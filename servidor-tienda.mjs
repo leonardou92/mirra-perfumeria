@@ -40,6 +40,16 @@ const RUTAS_PANEL = ['/login', '/influencer', '/dashboard', '/productos', '/prov
 const PREFIJOS_PANEL = ['/reportes/', '/admin/'];
 const SLUG_FAVORITOS = 'favoritos';
 
+// Título y descripción de cada página (los mismos que usa la tienda para la pestaña)
+const PAGINAS_SEO = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'src', 'lib', 'paginasSeo.json'), 'utf8'));
+  } catch (e) {
+    console.error('[tienda] No se pudo leer src/lib/paginasSeo.json:', e.message);
+    return {};
+  }
+})();
+
 // ---------- Utilidades ----------
 const escapar = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 // JSON dentro de <script>: que "</script>" no corte la etiqueta
@@ -346,6 +356,15 @@ async function pagina(req, res, ruta) {
     }
   }
   if (ruta === '/rastreo' || ruta.startsWith('/p/')) return html(200, plantilla, noGuardar);
+  // Título y descripción propios (src/lib/paginasSeo.json); la dirección oficial va sin ?filtros
+  const limpia = ruta.length > 1 ? ruta.replace(/\/+$/, '') : ruta;
+  const textos = PAGINAS_SEO[limpia];
+  if (textos) {
+    return html(200, ponerEtiquetas(plantilla, {
+      titulo: textos.titulo, descripcion: textos.descripcion, url: `${SITIO}${limpia === '/' ? '/' : limpia}`,
+      imagen: `${SITIO}/logoColor.png`, tipo: 'website',
+    }));
+  }
   return html(200, plantilla);
 }
 

@@ -43,6 +43,7 @@ import ProtectedRoute from "./components/ProtectedRoute";
 import ModuleProtectedRoute from "./components/ModuleProtectedRoute";
 import PublicSite from "./components/PublicSite";
 import ScrollToTop from "./components/ScrollToTop";
+import { TituloPagina } from "./lib/paginasSeo";
 
 const queryClient = new QueryClient();
 
@@ -53,6 +54,7 @@ const App = () => (
       <Sonner />
       <BrowserRouter>
         <ScrollToTop />
+        <TituloPagina />
         <Routes>
           {/* Web pública. El panel y el login no cargan Google Ads. */}
           <Route element={<PublicSite />}>

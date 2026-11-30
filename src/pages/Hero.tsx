@@ -18,6 +18,7 @@ import { trackCatalogPageView } from '@/lib/google-ads';
 import { toast } from 'sonner';
 import { SLUG_FAVORITOS, useFavoritos } from '@/lib/favoritos';
 import { idDesdeSlug, slugPerfume } from '@/lib/compartir';
+import { tituloDeRuta } from '@/lib/paginasSeo';
 import { ArrowLeft, Loader2, X, Search, User, Phone, FileText, Trash2, Send, MessageCircle, TicketPercent, Check, Heart } from 'lucide-react';
 
 import Footer from '@/components/Footer';
@@ -137,13 +138,13 @@ export default function Hero() {
   // Con la ficha abierta, la dirección de arriba es la del perfume (/perfume/...): si el cliente la copia
   // o recarga, vuelve a ese perfume. Al cerrar, vuelve la dirección de antes. Se cambia sin avisar al
   // enrutador, así la lista de abajo (categoría, filtros, página) no se mueve.
-  const direccionAntes = useRef<{ url: string; titulo: string } | null>(null);
+  const direccionAntes = useRef<{ url: string } | null>(null);
   const perfumeAbierto = sheetProduct?.product ?? null;
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if (perfumeAbierto) {
       if (!direccionAntes.current) {
-        direccionAntes.current = { url: `${window.location.pathname}${window.location.search}${window.location.hash}`, titulo: document.title };
+        direccionAntes.current = { url: `${window.location.pathname}${window.location.search}${window.location.hash}` };
       }
       const ficha = perfumeAbierto.ficha;
       const nombre = ficha?.nombre_mirra?.trim() || nombreTienda(perfumeAbierto).replace(/^\s*\d+\.\s*/, '');
@@ -158,7 +159,7 @@ export default function Hero() {
       if (`${window.location.pathname}${window.location.search}` !== url) {
         window.history.replaceState(window.history.state, '', url);
       }
-      document.title = antes.titulo.includes('|') ? 'Mirra Perfumería' : antes.titulo;
+      document.title = tituloDeRuta(url.split(/[?#]/)[0]);
     }
   }, [perfumeAbierto]);
 
