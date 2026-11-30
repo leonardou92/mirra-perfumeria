@@ -2,7 +2,7 @@
 // Se guardan solo en este teléfono/navegador (localStorage), sin cuenta ni datos del cliente.
 // Si cambia de teléfono o borra el navegador, la lista se pierde.
 import { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 
 const CLAVE = 'mirra_favoritos';
@@ -42,15 +42,18 @@ export function useFavoritos(): Set<number> {
 export function useFavorito(id: number) {
   const favs = useFavoritos();
   const navigate = useNavigate();
+  const { pathname } = useLocation();
   const es = favs.has(id);
   const alternar = () => {
     const lista = leerFavoritos().filter((x) => x !== id);
     if (!es) lista.unshift(id);
     guardar(lista);
     if (es) toast('Quitado de tus favoritos', { duration: 2000 });
+    // "Ver" lleva a la pestaña; si ya se está en ella no hace falta
+    else if (pathname === `/categoria/${SLUG_FAVORITOS}`) toast('Guardado en tus favoritos', { duration: 2000 });
     else toast('Guardado en tus favoritos', {
       duration: 2500,
-      action: { label: 'Ver', onClick: () => navigate(`/categoria/${SLUG_FAVORITOS}`, { state: { keepScroll: false } }) },
+      action: { label: 'Ver', onClick: () => navigate(`/categoria/${SLUG_FAVORITOS}`, { state: { keepScroll: true } }) },
     });
   };
   return { es, alternar };

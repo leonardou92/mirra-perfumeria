@@ -354,7 +354,9 @@ export default function Hero() {
     if (catalogProducts.some((p) => slugsDe(p).includes('mujer'))) lista.push({ slug: 'mujer', label: 'Mujer' });
     if (conSet) lista.unshift({ slug: 'set', label: 'Set toda ocasión', set: true });
     // "♥ Mis favoritos (n)": solo si hay alguno (o si ya se está viendo esa pestaña)
-    if (favoritos.size > 0 || enFavoritos) lista.push({ slug: SLUG_FAVORITOS, label: `♥ Mis favoritos${favoritos.size ? ` (${favoritos.size})` : ''}` });
+    // (cuenta solo los que siguen en la tienda: un perfume ocultado del catálogo no se cuenta)
+    const nFav = catalogProducts.filter((p) => favoritos.has(p.id)).length;
+    if (nFav > 0 || enFavoritos) lista.push({ slug: SLUG_FAVORITOS, label: `♥ Mis favoritos${nFav ? ` (${nFav})` : ''}` });
     return lista.length > 1 ? lista : [];
   })();
 
@@ -615,8 +617,18 @@ export default function Hero() {
         ) : enFavoritos && products.length === 0 ? (
           <div ref={listaRef} className="mx-auto max-w-sm px-4 py-12 text-center text-[13px] leading-relaxed text-mirra-suave sm:text-sm">
             <Heart className="mx-auto mb-2 h-8 w-8 text-mirra-oro" strokeWidth={1.4} />
-            <h3 className="mb-1.5 font-bell-mt text-[21px] font-normal text-mirra-tinta">Aún no tienes favoritos</h3>
-            Toca el corazón de un perfume para guardarlo aquí y encontrarlo rápido después.
+            {!catalogProducts.some((p) => favoritos.has(p.id)) ? (
+              <>
+                <h3 className="mb-1.5 font-bell-mt text-[21px] font-normal text-mirra-tinta">Aún no tienes favoritos</h3>
+                Toca el corazón de un perfume para guardarlo aquí y encontrarlo rápido después.
+              </>
+            ) : (
+              // Tiene favoritos, pero la búsqueda o los Filtros los esconden
+              <>
+                <h3 className="mb-1.5 font-bell-mt text-[21px] font-normal text-mirra-tinta">Ningún favorito coincide</h3>
+                Prueba con otra búsqueda o quita los Filtros.
+              </>
+            )}
           </div>
         ) : (
           <div ref={listaRef} className="grid grid-cols-2 gap-3 sm:gap-5 md:grid-cols-3 lg:grid-cols-4">
@@ -976,8 +988,9 @@ export default function Hero() {
                                 <h3 className="text-sm font-semibold text-mirra-tinta line-clamp-2 leading-tight">
                                   {nombreTienda(it.product)}
                                 </h3>
-                                {it.product?.ficha?.inspirado_en?.trim() && (
-                                  <p className="mt-0.5 line-clamp-1 text-[11px] leading-tight text-mirra-suave">Inspirado en {it.product.ficha.inspirado_en.trim()}</p>
+                                {/* Hasta 2 renglones; solo con nombre Mirra (sin él, el nombre ya es el del original) */}
+                                {it.product?.ficha?.nombre_mirra?.trim() && it.product.ficha.inspirado_en?.trim() && (
+                                  <p className="mt-0.5 line-clamp-2 text-[11px] leading-tight text-mirra-suave">Inspirado en {it.product.ficha.inspirado_en.trim()}</p>
                                 )}
                                 </div>
                                 <button
