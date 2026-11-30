@@ -274,14 +274,14 @@ export default function ProductQuickSheet({ product, tasa, origen, onClose, onAd
                   <p className="mb-2 text-[9.5px] font-semibold uppercase tracking-[0.14em] text-mirra-suave">Si te gusta este, prueba</p>
                   <FilaParecidos>
                     {sugeridos.map(({ producto, motivo }) => (
-                      <button key={producto.id} type="button" onClick={() => onAbrir(producto)} className="flex w-[124px] shrink-0 snap-start flex-col justify-start text-left">
+                      <button key={producto.id} type="button" onClick={() => onAbrir(producto)} className="flex w-[136px] shrink-0 snap-start flex-col justify-start text-left">
                         <span className="block aspect-square overflow-hidden rounded-xl bg-mirra-crema">
                           <FotoProducto product={producto} ml={30} alt="" loading="lazy" className="h-full w-full object-cover" />
                         </span>
                         <span className="mt-1.5 block line-clamp-2 text-[11.5px] font-semibold leading-tight text-mirra-tinta">{nombreTienda(producto)}</span>
-                        {/* "Inspirado en" en un renglón (con … si es largo); solo si tiene nombre Mirra, para no repetir el nombre */}
+                        {/* "Inspirado en" hasta en 2 renglones (con … si es más largo); solo si tiene nombre Mirra, para no repetir el nombre */}
                         {fichaDe(producto)?.nombre_mirra && producto.ficha?.inspirado_en?.trim() && (
-                          <span className="mt-0.5 block truncate text-[10.5px] leading-snug text-mirra-suave">Inspirado en {producto.ficha.inspirado_en.trim()}</span>
+                          <span className="mt-0.5 line-clamp-2 text-[10.5px] leading-snug text-mirra-suave">Inspirado en {producto.ficha.inspirado_en.trim()}</span>
                         )}
                         {/* El motivo, aparte: más separado, en cursiva dorada suave */}
                         {motivo && <span className="mt-1.5 block text-[10px] italic leading-snug text-mirra-oro-osc/85">{motivo}</span>}
@@ -343,7 +343,7 @@ function FilaParecidos({ children }: { children: React.ReactNode }) {
     return () => ro.disconnect();
   }, [medir, children]);
   const mover = (dir: 1 | -1) => ref.current?.scrollBy({ left: dir * ref.current.clientWidth * 0.8, behavior: 'smooth' });
-  const flecha = 'absolute top-[62px] z-10 hidden h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full border border-mirra-linea bg-white text-mirra-tinta shadow-[0_4px_12px_rgba(40,30,20,0.12)] transition hover:bg-mirra-fondo [@media(hover:hover)_and_(pointer:fine)]:flex';
+  const flecha = 'absolute top-[68px] z-10 hidden h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full border border-mirra-linea bg-white text-mirra-tinta shadow-[0_4px_12px_rgba(40,30,20,0.12)] transition hover:bg-mirra-fondo [@media(hover:hover)_and_(pointer:fine)]:flex';
   return (
     <div className="relative">
       <div
