@@ -58,6 +58,8 @@ const App = () => (
           <Route element={<PublicSite />}>
             <Route path="/" element={<Hero />} />
             <Route path="/categoria/:categorySlug" element={<Hero />} />
+            {/* Página de cada perfume para Google: la tienda con ese perfume abierto (servidor-tienda.mjs la entrega ya escrita) */}
+            <Route path="/perfume/:perfumeSlug" element={<Hero />} />
             <Route path="/about" element={<AboutUs />} />
             <Route path="/comunidad" element={<Comunidad />} />
             <Route path="/set-toda-ocasion" element={<SetTodaOcasion />} />
