@@ -942,6 +942,9 @@ export default function Hero() {
                                 <h3 className="text-sm font-semibold text-mirra-tinta line-clamp-2 leading-tight">
                                   {nombreTienda(it.product)}
                                 </h3>
+                                {it.product?.ficha?.inspirado_en?.trim() && (
+                                  <p className="mt-0.5 line-clamp-1 text-[11px] leading-tight text-mirra-suave">Inspirado en {it.product.ficha.inspirado_en.trim()}</p>
+                                )}
                                 </div>
                                 <button
                                   onClick={() => removeItem(it.key)}

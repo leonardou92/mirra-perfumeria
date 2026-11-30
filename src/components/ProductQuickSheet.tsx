@@ -38,8 +38,11 @@ type Foto = { etiqueta: string; src?: string; texto?: Texto };
 // Los tamaños y el botón quedan siempre abajo, como antes.
 export default function ProductQuickSheet({ product, tasa, origen, onClose, onAdd, catalogo, onAbrir }: Props) {
   const presentaciones = presentacionesDe(product);
-  // Empieza en el tamaño disponible más barato (los agotados se ven apagados)
-  const [elegida, setElegida] = useState(() => Math.max(0, presentaciones.findIndex((p) => !p.agotada)));
+  // Empieza en un tamaño al azar entre los disponibles (7 ml incluido; los agotados se ven apagados)
+  const [elegida, setElegida] = useState(() => {
+    const libres = presentaciones.map((p, i) => (p.agotada ? -1 : i)).filter((i) => i >= 0);
+    return libres.length ? libres[Math.floor(Math.random() * libres.length)] : 0;
+  });
   const actual = presentaciones[elegida];
   const ficha = fichaDe(product);
   const [abierta, setAbierta] = useState(false);
@@ -274,6 +277,9 @@ export default function ProductQuickSheet({ product, tasa, origen, onClose, onAd
                           <FotoProducto product={producto} ml={30} alt="" loading="lazy" className="h-full w-full object-cover" />
                         </span>
                         <span className="mt-1.5 block line-clamp-2 text-[11.5px] font-semibold leading-tight text-mirra-tinta">{nombreTienda(producto)}</span>
+                        {producto.ficha?.inspirado_en?.trim() && (
+                          <span className="mt-0.5 block line-clamp-1 text-[10.5px] leading-snug text-mirra-suave">Inspirado en {producto.ficha.inspirado_en.trim()}</span>
+                        )}
                         {motivo && <span className="mt-0.5 block text-[10.5px] leading-snug text-mirra-suave">{motivo}</span>}
                       </button>
                     ))}
