@@ -1187,8 +1187,10 @@ export async function completarPedidoAtomico(
       const hasPago = Object.prototype.hasOwnProperty.call(pagoOrOptions, 'pago');
       const hasAjustes = Object.prototype.hasOwnProperty.call(pagoOrOptions, 'ajustes');
       if (hasPago || hasAjustes) {
-        if (hasPago) pago = pagoOrOptions.pago;
-        if (hasAjustes) ajustes = pagoOrOptions.ajustes;
+        // Ya se revisó arriba que trae `pago` y/o `ajustes` (TypeScript no lo deduce de hasOwnProperty)
+        const opciones = pagoOrOptions as { pago?: any; ajustes?: any };
+        if (hasPago) pago = opciones.pago;
+        if (hasAjustes) ajustes = opciones.ajustes;
       } else {
         pago = pagoOrOptions;
       }
