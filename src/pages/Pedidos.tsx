@@ -4,7 +4,7 @@ import { lineasConSets, NOMBRE_SET, type EtiquetaSet } from '@/lib/setsPedido';
 import { Layout } from "@/components/Layout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { getPedidosStats, getPedidosPaginated, getPedidoVenta, completarPedidoVenta, cancelarPedidoVenta, API_URL, getToken, createPago, updatePedidoAjustes, applyCouponToPedido, removeCouponFromPedido, getBancos, getFormasPago, apiFetch, getTasaBySimbolo, getTasasCambio, getPagosByPedido, getPagos, getProducto, getOrdenProduccionDetailed, createProduccion, getAlmacenes, getFormula, getProductos, getFormulas, getCatalogoPaginated, completarOrdenProduccion, searchPedidos, getPedidosCuponesResumen, setDescuentoMayorPedido } from "@/integrations/api";
+import { getPedidosStats, getPedidosPaginated, getPedidoVenta, completarPedidoVenta, cancelarPedidoVenta, API_URL, getToken, createPago, updatePedidoAjustes, applyCouponToPedido, removeCouponFromPedido, getBancos, getFormasPago, apiFetch, getTasaBySimbolo, getTasasCambio, getPagosByPedido, getPagos, getProducto, getOrdenProduccionDetailed, createProduccion, getAlmacenes, getFormula, getProductos, getFormulas, getCatalogoPaginated, getProductosParaPedido, completarOrdenProduccion, searchPedidos, getPedidosCuponesResumen, setDescuentoMayorPedido } from "@/integrations/api";
 import PaymentByBank from '@/components/PaymentByBank';
 import { parseApiError, getImageUrl } from '@/lib/utils';
 import { Eye, ChevronLeft, ChevronRight, Loader2, User, Phone, FileText, TicketPercent, ClipboardCopy, Store, Truck, Bike, Pencil, Search } from 'lucide-react';
@@ -1415,18 +1415,30 @@ export default function Pedidos() {
     })();
   }, []);
 
+  // Perfumes para "Agregar producto": con los ocultos de la tienda y sin agotados (lista del panel).
+  // Si esa lista falla (p. ej. el servidor aún no la tiene), se usa el catálogo de la tienda sin agotados.
+  const productosParaAgregar = async (q?: string, limit = 1000) => {
+    try {
+      return await getProductosParaPedido({ q, limit });
+    } catch (errPanel) {
+      console.debug('getProductosParaPedido falló, usando el catálogo de la tienda:', errPanel);
+      const res: any = await getCatalogoPaginated({ q, includeOutOfStock: true, limit });
+      const list = Array.isArray(res) ? res : (res?.items || res?.data || []);
+      return (list || [])
+        .filter((p: any) => !p.agotado)
+        .map((p: any) => ({ ...p, formulas: Array.isArray(p.formulas) ? p.formulas.filter((f: any) => !f.agotada) : p.formulas }));
+    }
+  };
+
   // Cargar lista de productos para agregar (cuando se abre el modal)
-  // Preferir el catálogo público (rápido, sin token). Hacemos fallback a /productos protegido.
   const loadProductosOptions = async (force = false) => {
     try {
       if (!force && Array.isArray(productosOptions) && productosOptions.length > 0) return;
       try {
-        const res: any = await getCatalogoPaginated({ includeOutOfStock: true, limit: 1000 });
-        const list = Array.isArray(res) ? res : (res?.items || res?.data || []);
-        setProductosOptions(list || []);
+        setProductosOptions(await productosParaAgregar());
         return;
       } catch (errCat) {
-        console.debug('getCatalogoPaginated falló, intentando fallback a /productos:', errCat);
+        console.debug('La lista de productos para agregar falló, intentando fallback a /productos:', errCat);
       }
 
       const res = await getProductos();
@@ -1451,8 +1463,7 @@ export default function Pedidos() {
       }
       setProductSearchLoading(true);
       try {
-        const res: any = await getCatalogoPaginated({ q: term, includeOutOfStock: true, limit: 50 });
-        const list = Array.isArray(res) ? res : (res?.items || res?.data || []);
+        const list = await productosParaAgregar(term, 50);
         if (!mounted) return;
         setProductosOptions(list || []);
         setShowProductDropdown(true);
@@ -3106,6 +3117,8 @@ export default function Pedidos() {
                               {pr.nombre ?? pr.name ?? pr.producto_nombre ?? `#${pr.id}`}
                               {/* Nombre Mirra de la ficha (también se puede buscar por él) */}
                               {pr.ficha?.nombre_mirra && <span className="block text-xs text-gray-500">{pr.ficha.nombre_mirra}</span>}
+                              {/* Oculto en la tienda: el cliente no lo ve, pero se puede vender desde aquí */}
+                              {pr.oculto && <span className="mt-0.5 inline-block rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">Oculto en la tienda</span>}
                             </li>
                           ))
                         ) : (
