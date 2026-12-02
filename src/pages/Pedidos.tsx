@@ -2396,9 +2396,10 @@ export default function Pedidos() {
         {/* Detalle del pedido en modal */}
         <Dialog open={isDetailOpen} onOpenChange={setIsDetailOpen}>
           {/* En teléfonos (menos de 640 px) todo el detalle se desliza junto y solo los botones quedan fijos abajo;
-              antes los datos de arriba y los botones tapaban los productos. Desde sm (tablet y PC) queda como siempre.
+              antes los datos de arriba y los botones tapaban los productos. Desde sm (PC) queda como siempre.
+              Tablet (tablet:): igual que el teléfono; con datos y botones fijos a los productos les quedaba muy poco espacio.
               PC grande (desde 1280 px): la ventana usa casi todo el ancho, hasta 1440 px (pedido del dueño). */}
-          <DialogContent className={`max-w-6xl xl:max-w-[1440px] h-[100dvh] ${showPaymentInline ? 'sm:h-auto sm:max-h-[90vh] xl:max-h-[94vh] tablet:h-auto tablet:max-h-[96dvh]' : 'sm:h-[90vh] xl:h-[94vh] tablet:h-[96dvh]'} w-full sm:w-auto xl:w-[calc(100vw-64px)] tabletv:w-[calc(100vw-24px)] flex flex-col p-0 gap-0 bg-[#fcfbfa] shadow-2xl overflow-y-auto overscroll-contain sm:overflow-hidden rounded-none sm:rounded-2xl transition-all duration-200`}>
+          <DialogContent className={`max-w-6xl xl:max-w-[1440px] h-[100dvh] ${showPaymentInline ? 'sm:h-auto sm:max-h-[90vh] xl:max-h-[94vh] tablet:h-auto tablet:max-h-[96dvh]' : 'sm:h-[90vh] xl:h-[94vh] tablet:h-[96dvh]'} w-full sm:w-auto xl:w-[calc(100vw-64px)] tabletv:w-[calc(100vw-24px)] flex flex-col p-0 gap-0 bg-[#fcfbfa] shadow-2xl overflow-y-auto overscroll-contain sm:overflow-hidden tablet:overflow-y-auto rounded-none sm:rounded-2xl transition-all duration-200`}>
             <DialogHeader className="p-5 text-left tableth:px-5 tableth:py-3 border-b border-border shrink-0 bg-card z-10 space-y-2 tableth:space-y-1.5">
               <DialogTitle className="font-bell-mt text-[26px] font-normal tracking-normal text-foreground flex items-center gap-2.5">
                 <span>Pedido #{selectedPedido?.id ?? ''}</span>
@@ -2564,7 +2565,7 @@ export default function Pedidos() {
               )}
             </DialogHeader>
 
-            <div id="modal-scroll-container" className={`flex-none sm:flex-1 sm:overflow-y-auto p-4 sm:p-6 bg-[#f8f6f4] space-y-5 sm:min-h-0 ${showPaymentInline ? 'hidden' : ''}`}>
+            <div id="modal-scroll-container" className={`flex-none sm:flex-1 sm:overflow-y-auto tablet:flex-none tablet:overflow-visible p-4 sm:p-6 bg-[#f8f6f4] space-y-5 sm:min-h-0 ${showPaymentInline ? 'hidden' : ''}`}>
               {detailLoading ? (
                 <div className="flex items-center justify-center py-20 text-gray-400">
                   <Loader2 className="w-8 h-8 animate-spin mr-2" />
@@ -3327,7 +3328,7 @@ export default function Pedidos() {
 
             {/* Teléfono: fijo abajo y compacto (menos alto) para que se vean los productos; tablet y PC igual que antes */}
             {/* Mientras se registra el pago, el pie del pedido se oculta: el pago tiene su propio botón */}
-            <DialogFooter className={`${showPaymentInline ? 'hidden' : ''} sticky bottom-0 sm:static p-2.5 sm:p-4 bg-card border-t border-border shrink-0 z-10 mt-auto w-full flex-col sm:flex-col sm:space-x-0 gap-1.5 sm:gap-2 shadow-[0_-6px_20px_rgba(15,23,42,0.04)]`}>
+            <DialogFooter className={`${showPaymentInline ? 'hidden' : ''} sticky bottom-0 sm:static tablet:sticky p-2.5 sm:p-4 bg-card border-t border-border shrink-0 z-10 mt-auto w-full flex-col sm:flex-col sm:space-x-0 gap-1.5 sm:gap-2 shadow-[0_-6px_20px_rgba(15,23,42,0.04)]`}>
               {/* Resumen por tamaño, a la vista justo antes de completar (sirve para revisar el paquete) */}
               <ResumenTamanos lineas={selectedPedido?.productos} conTotal className="w-full" />
               <div className="w-full flex flex-col md:flex-row tabletv:flex-wrap items-stretch md:items-center justify-between gap-2">
