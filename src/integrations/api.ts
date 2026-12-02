@@ -1233,6 +1233,11 @@ export async function cancelarPedidoVenta(id: number) {
   return apiFetch(`/pedidos-venta/${id}/cancelar`, { method: 'POST' });
 }
 
+// Activar de nuevo un pedido cancelado (vuelve a Pendiente): POST /api/pedidos-venta/:id/reactivar
+export async function reactivarPedidoVenta(id: number) {
+  return apiFetch(`/pedidos-venta/${id}/reactivar`, { method: 'POST' });
+}
+
 // Envío público de pedido (sin Authorization). Útil para checkout público que no requiere token.
 export async function createPedidoVentaPublic(data: any) {
   const normalizePhoneForWhatsapp = (value: string) => {

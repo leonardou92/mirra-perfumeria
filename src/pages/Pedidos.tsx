@@ -4,7 +4,7 @@ import { lineasConSets, NOMBRE_SET, type EtiquetaSet } from '@/lib/setsPedido';
 import { Layout } from "@/components/Layout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { getPedidosStats, getPedidosPaginated, getPedidoVenta, completarPedidoVenta, cancelarPedidoVenta, API_URL, getToken, createPago, updatePedidoAjustes, applyCouponToPedido, removeCouponFromPedido, getBancos, getFormasPago, apiFetch, getTasaBySimbolo, getTasasCambio, getPagosByPedido, getPagos, getProducto, getOrdenProduccionDetailed, createProduccion, getAlmacenes, getFormula, getProductos, getFormulas, getCatalogoPaginated, getProductosParaPedido, completarOrdenProduccion, searchPedidos, getPedidosCuponesResumen, setDescuentoMayorPedido } from "@/integrations/api";
+import { getPedidosStats, getPedidosPaginated, getPedidoVenta, completarPedidoVenta, cancelarPedidoVenta, API_URL, getToken, createPago, updatePedidoAjustes, applyCouponToPedido, removeCouponFromPedido, getBancos, getFormasPago, apiFetch, getTasaBySimbolo, getTasasCambio, getPagosByPedido, getPagos, getProducto, getOrdenProduccionDetailed, createProduccion, getAlmacenes, getFormula, getProductos, getFormulas, getCatalogoPaginated, getProductosParaPedido, reactivarPedidoVenta, completarOrdenProduccion, searchPedidos, getPedidosCuponesResumen, setDescuentoMayorPedido } from "@/integrations/api";
 import PaymentByBank from '@/components/PaymentByBank';
 import { parseApiError, getImageUrl } from '@/lib/utils';
 import { Eye, ChevronLeft, ChevronRight, Loader2, User, Phone, FileText, TicketPercent, ClipboardCopy, Store, Truck, Bike, Pencil, Search } from 'lucide-react';
@@ -2042,6 +2042,32 @@ export default function Pedidos() {
     }
   }
 
+  // Activar de nuevo un pedido cancelado: vuelve a Pendiente (el servidor deshace lo que hizo cancelar)
+  async function handleActivarPedido() {
+    if (!selectedPedido?.id) return;
+    const ok = window.confirm('¿Seguro que deseas ACTIVAR de nuevo este pedido? Volverá a quedar Pendiente.');
+    if (!ok) return;
+    setCanceling(true);
+    try {
+      const resp: any = await reactivarPedidoVenta(selectedPedido.id);
+      toast.success('Pedido activado: ahora está Pendiente');
+      (resp?.avisos || []).forEach((a: string) => toast.warning(a));
+      setPedidos((list) => list.map((p) => (p.id === selectedPedido.id ? { ...p, estado: 'Pendiente' } : p)));
+      // Recargar el pedido: puede cambiar la tasa y el cupón
+      await openDetalle(selectedPedido.id);
+    } catch (err) {
+      console.error('Error activando pedido', err);
+      if (err instanceof Error && /401/.test(err.message)) {
+        toast.error('No autorizado. Por favor inicia sesión.');
+        navigate('/login', { replace: true });
+      } else {
+        toast.error(parseApiError(err) || 'No se pudo activar el pedido');
+      }
+    } finally {
+      setCanceling(false);
+    }
+  }
+
   // units: cuántas unidades quitar; 'all' (o todas las de la línea) elimina la línea completa
   async function handleDeleteLineConfirmed(units: number | 'all' = 'all') {
     if (!selectedPedido?.id || !deleteLine?.id) return;
@@ -3341,9 +3367,15 @@ export default function Pedidos() {
                   </Button>
                 </div>
                 <div className="grid grid-cols-2 gap-1.5 sm:gap-2 md:flex">
-                  <Button variant="outline" onClick={handleCancelarPedido} disabled={canceling || selectedPedido?.estado === 'Completado' || selectedPedido?.estado === 'Cancelado'} className="h-9 sm:h-10 border-red-200 bg-transparent text-red-700 hover:bg-red-50 hover:text-red-800">
-                    {canceling ? 'Procesando...' : 'Cancelar pedido'}
-                  </Button>
+                  {selectedPedido?.estado === 'Cancelado' ? (
+                    <Button variant="outline" onClick={handleActivarPedido} disabled={canceling} className="h-9 sm:h-10 border-emerald-300 bg-transparent text-emerald-800 hover:bg-emerald-50 hover:text-emerald-900">
+                      {canceling ? 'Procesando...' : 'Activar pedido'}
+                    </Button>
+                  ) : (
+                    <Button variant="outline" onClick={handleCancelarPedido} disabled={canceling || selectedPedido?.estado === 'Completado'} className="h-9 sm:h-10 border-red-200 bg-transparent text-red-700 hover:bg-red-50 hover:text-red-800">
+                      {canceling ? 'Procesando...' : 'Cancelar pedido'}
+                    </Button>
+                  )}
                   <Button variant="ghost" className="h-9 sm:h-10" onClick={closeDetalle}>Cerrar</Button>
                 </div>
               </div>
