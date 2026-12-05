@@ -1,18 +1,37 @@
-import React, { useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import Header from '@/components/Header';
-import ProductCard from '@/components/ProductCard';
-import { getCatalogoPaginated, getCachedTasaActiva, createPedidoVentaPublic, lookupClienteByCedula, validarCuponPublic } from '@/integrations/api';
-import useCart, { CartItem } from '@/hooks/use-cart';
+import CatalogProductCard from '@/components/CatalogProductCard';
+import ProductQuickSheet from '@/components/ProductQuickSheet';
+import FotoProducto from '@/components/FotoProducto';
+import { mlDeNombre, nombreTienda } from '@/lib/fichaTienda';
+import { volarAlCarrito, bajarAlCatalogo, presentationLabel } from '@/lib/catalog';
+import { agruparPorSet, etiquetasParaEnviar, NOMBRE_SET } from '@/lib/setsPedido';
+import { getCatalogoPaginated, getCachedTasaActiva, createPedidoVentaPublic, lookupClienteByCedula, validarCuponPublic, getDescuentoMayorPublic, type ConfigDescuentoMayor } from '@/integrations/api';
+import { calcularDescuentoMayor, elegirDescuento, mlDe } from '@/lib/descuentoMayor';
+import { faltanSieteMl, avisoSieteMl } from '@/lib/minimoSieteMl';
+import { BarraDescuentoMayor, SugerenciasDescuentoMayor } from '@/components/CarritoMayor';
+import useCart, { CartItem, avisoSinEsencia } from '@/hooks/use-cart';
 import { Product } from '@/lib/types';
 import { getImageUrl } from '@/lib/utils';
 import { trackCatalogPageView } from '@/lib/google-ads';
 import { toast } from 'sonner';
-import { Loader2, X, Search, User, Phone, FileText, Trash2, Send, MessageCircle, TicketPercent, Check } from 'lucide-react';
+import { SLUG_FAVORITOS, useFavoritos } from '@/lib/favoritos';
+import { idDesdeSlug, slugPerfume } from '@/lib/compartir';
+import { tituloDeRuta } from '@/lib/paginasSeo';
+import { ArrowLeft, Loader2, X, Search, User, Phone, FileText, Trash2, Send, MessageCircle, TicketPercent, Check, Heart } from 'lucide-react';
 
 import Footer from '@/components/Footer';
-import ProductCarousel from '@/components/SocialMediaCarousel';
+import FeaturedShowcase from '@/components/FeaturedShowcase';
+import PortadaCinta from '@/components/PortadaCinta';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { productoDesdeCatalogo, slugifyCategory } from '@/lib/catalogoPublico';
+import { MOMENTOS_FILTRO, MOMENTOS_SET, RUTA_SET, haySet, momentoDe, pasaFiltros, type SeleccionFiltros } from '@/lib/setTodaOcasion';
+import { FAMILIAS } from '@/lib/fichaPerfume';
+import FiltrosTienda from '@/components/FiltrosTienda';
+import { AvisoSetTodaOcasion, FranjaSetTodaOcasion } from '@/components/SetTodaOcasionPromo';
+import { useBloquearScroll } from '@/hooks/useBloquearScroll';
+import CheckoutModal, { CheckoutDeliveryReview } from '@/components/CheckoutModal';
 
 interface CuponPublico {
   id: number;
@@ -23,6 +42,10 @@ interface CuponPublico {
   colaborador_nombre?: string | null;
 }
 
+// Filtros (familia y momento) guardados en la dirección: ?familia=dulce,citrico&momento=noche
+const leerLista = (valor: string | null, validos: readonly { v: string }[]) =>
+  (valor || '').split(',').filter((v) => validos.some((x) => x.v === v));
+
 export default function Hero() {
   const [fullProducts, setFullProducts] = useState<Product[] | null>(null);
   const [catalogProducts, setCatalogProducts] = useState<Product[]>([]);
@@ -32,11 +55,38 @@ export default function Hero() {
   const [perPage] = useState(12);
   const [loading, setLoading] = useState(false);
   const [total, setTotal] = useState<number | null>(null);
-  const { categorySlug } = useParams();
+  const { categorySlug, perfumeSlug } = useParams();
   const selectedCategory = categorySlug || 'all';
+  const enFavoritos = selectedCategory === SLUG_FAVORITOS;
+  const favoritos = useFavoritos();
   const [search, setSearch] = useState<string>('');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const paramFamilia = searchParams.get('familia');
+  const paramMomento = searchParams.get('momento');
+  const seleccion: SeleccionFiltros = useMemo(() => ({
+    familias: leerLista(paramFamilia, FAMILIAS),
+    momentos: leerLista(paramMomento, MOMENTOS_FILTRO),
+  }), [paramFamilia, paramMomento]);
+  // Perfumes después de la búsqueda y Hombre/Mujer, antes de los filtros (para contar cada opción)
+  const [baseFiltros, setBaseFiltros] = useState<Product[]>([]);
+  const [filtrosAbiertos, setFiltrosAbiertos] = useState(false);
+  const navigate = useNavigate();
+  // Ventana con la foto grande para elegir la presentación
+  const [sheetProduct, setSheetProduct] = useState<{ product: Product; foto: HTMLImageElement | null } | null>(null);
+  // Altura del encabezado fijo: los filtros se pegan justo debajo al bajar
+  const [headerHeight, setHeaderHeight] = useState(0);
+  const filtrosRef = useRef<HTMLDivElement>(null);
+  const listaRef = useRef<HTMLDivElement>(null);
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
+  const [deliveryReview, setDeliveryReview] = useState<CheckoutDeliveryReview | null>(null);
+  // Pedido recién creado: pantalla "Pedido recibido" con el botón para enviarlo por WhatsApp
+  const [pedidoRecibido, setPedidoRecibido] = useState<{ pedidoId?: number; whatsappUrl: string } | null>(null);
+  // El carrito (con el checkout adentro) y el aviso de pedido recibido congelan la página de atrás
+  useBloquearScroll(isCartOpen || pedidoRecibido !== null);
+  const [confirmOrderRequest, setConfirmOrderRequest] = useState(0);
+  const [editDeliveryRequest, setEditDeliveryRequest] = useState(0);
+  const [checkoutSubmitting, setCheckoutSubmitting] = useState(false);
   const [nombreCliente, setNombreCliente] = useState('');
   const [telefonoCliente, setTelefonoCliente] = useState('');
   const [tipoDocumento, setTipoDocumento] = useState('V');
@@ -53,13 +103,105 @@ export default function Hero() {
   const [cuponAplicado, setCuponAplicado] = useState<CuponPublico | null>(null);
   const [cuponCargando, setCuponCargando] = useState(false);
   const [cuponError, setCuponError] = useState<string>('');
+  // El campo del cupón empieza cerrado (una línea) para dejar espacio a los perfumes
+  const [cuponAbierto, setCuponAbierto] = useState(false);
 
-  const { items: cartItems, addItem, removeItem, updateQty, clear, count } = useCart();
+  const { items: cartItems, addItem, removeItem, updateQty, clear, count, syncWithCatalog } = useCart();
   const [tasaPublic, setTasaPublic] = useState<any | null>(null);
+  // Reglas del descuento al mayor (si no cargan, el carrito funciona igual sin la barra)
+  const [configMayor, setConfigMayor] = useState<ConfigDescuentoMayor | null>(null);
+
+  useEffect(() => {
+    let activo = true;
+    getDescuentoMayorPublic()
+      .then((config) => { if (activo) setConfigMayor(config); })
+      .catch(() => { /* sin descuento al mayor visible */ });
+    return () => { activo = false; };
+  }, []);
+
+  // Enlace compartido (/p/... -> /?producto=33) o página del perfume (/perfume/rosas-y-almizcle-33):
+  // al cargar el catálogo abre ese perfume sobre la tienda
+  useEffect(() => {
+    if (catalogProducts.length === 0) return;
+    const params = new URLSearchParams(location.search);
+    const id = perfumeSlug ? idDesdeSlug(perfumeSlug) : Number(params.get('producto'));
+    if (!id || !Number.isInteger(id) || id <= 0) return;
+    const encontrado = catalogProducts.find((p) => Number(p.id) === id);
+    if (encontrado) setSheetProduct({ product: encontrado, foto: null });
+    params.delete('producto');
+    const resto = params.toString();
+    // Debajo queda la portada (la dirección del perfume la vuelve a poner el efecto de abajo)
+    navigate(`${perfumeSlug ? '/' : location.pathname}${resto ? `?${resto}` : ''}`, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catalogProducts]);
+
+  // Con la ficha abierta, la dirección de arriba es la del perfume (/perfume/...): si el cliente la copia
+  // o recarga, vuelve a ese perfume. Al cerrar, vuelve la dirección de antes. Se cambia sin avisar al
+  // enrutador, así la lista de abajo (categoría, filtros, página) no se mueve.
+  const direccionAntes = useRef<{ url: string } | null>(null);
+  const perfumeAbierto = sheetProduct?.product ?? null;
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (perfumeAbierto) {
+      if (!direccionAntes.current) {
+        direccionAntes.current = { url: `${window.location.pathname}${window.location.search}${window.location.hash}` };
+      }
+      const ficha = perfumeAbierto.ficha;
+      const nombre = ficha?.nombre_mirra?.trim() || nombreTienda(perfumeAbierto).replace(/^\s*\d+\.\s*/, '');
+      const inspirado = ficha?.inspirado_en?.trim();
+      window.history.replaceState(window.history.state, '', `/perfume/${slugPerfume(perfumeAbierto)}`);
+      document.title = `${nombre}${inspirado ? `, inspirado en ${inspirado}` : ''} | Mirra Perfumería`;
+    } else if (direccionAntes.current) {
+      const antes = direccionAntes.current;
+      direccionAntes.current = null;
+      // Si se entró directo a /perfume/..., debajo está la portada
+      const url = antes.url.startsWith('/perfume/') ? '/' : antes.url;
+      if (`${window.location.pathname}${window.location.search}` !== url) {
+        window.history.replaceState(window.history.state, '', url);
+      }
+      document.title = tituloDeRuta(url.split(/[?#]/)[0]);
+    }
+  }, [perfumeAbierto]);
+
+  // Al cargar el catálogo, el carrito guardado toma los precios actuales y avisa lo que cambió
+  useEffect(() => {
+    const cambios = syncWithCatalog(catalogProducts);
+    const lista = (nombres: string[]) => (nombres.length <= 2 ? nombres.join(' y ') : `${nombres.slice(0, 2).join(', ')} y ${nombres.length - 2} más`);
+    if (cambios.agotados.length > 0) {
+      toast.warning(`Se agotó ${lista(cambios.agotados)}`, { description: 'Quítalo de tu carrito para poder enviar el pedido.', duration: 7000 });
+    }
+    if (cambios.precios.length > 0) {
+      toast(`Actualizamos el precio de ${lista(cambios.precios)}`, { description: 'Tu carrito ya muestra el precio de hoy.', duration: 6000 });
+    }
+  }, [catalogProducts, syncWithCatalog]);
 
   useEffect(() => {
     trackCatalogPageView();
   }, []);
+
+  // Llegó desde "Comprar Ahora" en otra página: bajar a la lista de perfumes
+  const location = useLocation();
+  const irAlCatalogo = Boolean((location.state as { irAlCatalogo?: boolean } | null)?.irAlCatalogo);
+  useEffect(() => {
+    if (!irAlCatalogo) return;
+    const t = window.setTimeout(() => {
+      bajarAlCatalogo();
+      // Se usa una sola vez: si el cliente recarga la página, no vuelve a bajar sola
+      navigate(`${location.pathname}${location.search}`, { replace: true, state: null });
+    }, 150);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [irAlCatalogo, location.key]);
+
+  // Llegó desde el carrito de otra página (Comunidad, Nosotros, Rastreo): abrir el carrito aquí
+  const abrirCarrito = Boolean((location.state as { abrirCarrito?: boolean } | null)?.abrirCarrito);
+  useEffect(() => {
+    if (!abrirCarrito) return;
+    setIsCartOpen(true);
+    // Se usa una sola vez: si el cliente recarga la página, el carrito no se vuelve a abrir solo
+    navigate(`${location.pathname}${location.search}`, { replace: true, state: null });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [abrirCarrito, location.key]);
 
   const buscarClientePorCedula = async (value: string) => {
     const cedula = value.trim();
@@ -114,26 +256,7 @@ export default function Hero() {
         // getCatalogoPaginated normaliza a { items, meta }
         const items = Array.isArray(res) ? res : (res?.items ?? res?.data ?? []);
 
-        const productsList: Product[] = (Array.isArray(items) ? items : []).map((item: any) => ({
-          id: item.id ?? item.producto_id ?? 0,
-          name: item.nombre ?? item.name ?? '',
-          image_url: item.image_url ?? item.imagen ?? item.image ?? undefined,
-          featured: Boolean(item.destacado ?? item.featured ?? false),
-          brand: (item.marca && (item.marca.nombre ?? item.marca.name)) ?? item.marca_nombre ?? item.marca ?? item.brand ?? '',
-          category: (item.categoria && (item.categoria.nombre ?? item.categoria.name)) ?? item.categoria_nombre ?? item.categoria ?? item.category ?? '',
-          description: item.descripcion ?? item.description ?? '',
-          price: Number(item.precio_venta ?? item.price ?? 0) || 0,
-          precio_venta: item.precio_venta ?? null,
-          // Attach formulas and tamanos array from catalog (variants). `formulas` is used by the new API
-          formulas: Array.isArray(item.formulas) ? item.formulas : (item.formulas || []),
-          // Prefer explicit `tamanos` when present, otherwise fall back to `formulas` or `sizes`.
-          tamanos: Array.isArray(item.tamanos) ? item.tamanos : (Array.isArray(item.formulas) ? item.formulas : (item.sizes || [])),
-          stock: Number(item.stock ?? item.stock_disponible ?? 0) || 0,
-          // attach raw inventory and full objects for detail views
-          inventario: item.inventario ?? item.inventario_detalle ?? item.inventory ?? undefined,
-          categoria_obj: item.categoria ?? null,
-          marca_obj: item.marca ?? null,
-        } as Product));
+        const productsList: Product[] = (Array.isArray(items) ? items : []).map(productoDesdeCatalogo);
 
         if (!mounted) return;
         setCatalogProducts(productsList);
@@ -148,6 +271,8 @@ export default function Hero() {
         }
       } finally {
         if (mounted) setLoading(false);
+        // Avisa a la pantalla de entrada (index.html) que ya puede irse
+        (window as Window & { mirraEntradaLista?: () => void }).mirraEntradaLista?.();
       }
     };
     load();
@@ -155,31 +280,61 @@ export default function Hero() {
   }, []);
 
   useEffect(() => {
-    const q = search.trim().toLowerCase();
-    const filtered = q
-      ? catalogProducts.filter((product) => (
-        (product.name || '').toLowerCase().includes(q) ||
-        (product.brand || '').toLowerCase().includes(q) ||
-        (product.description || '').toLowerCase().includes(q) ||
-        (product.category || '').toLowerCase().includes(q)
-      ))
+    // Busca en el nombre, la marca, la descripción, la categoría y el perfume original (ficha);
+    // sin importar acentos ni mayúsculas, y cada palabra por separado ("black opium" = "opium black")
+    const sinAcentos = (t: string) => t.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    const palabras = sinAcentos(search.trim()).split(/\s+/).filter(Boolean);
+    const filtered = palabras.length
+      ? catalogProducts.filter((product) => {
+        const texto = sinAcentos([
+          product.name, product.ficha?.nombre_mirra, product.brand, product.description, product.category,
+          (product.categories || []).join(' '), product.ficha?.inspirado_en, product.ficha?.casa,
+        ].filter(Boolean).join(' '));
+        return palabras.every((p) => texto.includes(p));
+      })
       : catalogProducts;
 
     const categoryFiltered = selectedCategory === 'all'
       ? filtered
+      // "Mis favoritos": en el orden en que se marcaron (el último primero)
+      : enFavoritos
+      ? [...favoritos].map((id) => filtered.find((p) => p.id === id)).filter((p): p is Product => Boolean(p))
       : filtered.filter((product) => {
-        const catName = product.category || '';
-        const catSlug = catName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
-        return catSlug === selectedCategory.toLowerCase();
+        // Un perfume unisex (Hombre y Mujer) aparece en las dos categorías
+        const names = product.categories && product.categories.length > 0 ? product.categories : [product.category || ''];
+        return names.map(slugifyCategory).includes(selectedCategory.toLowerCase());
       });
 
-    setFullProducts(categoryFiltered);
-    setTotal(categoryFiltered.length);
-  }, [catalogProducts, search, selectedCategory]);
+    // Filtros de familia y momento (botón Filtros)
+    const conFiltros = categoryFiltered.filter((product) => pasaFiltros(product, seleccion));
+    setBaseFiltros(categoryFiltered);
+    setFullProducts(conFiltros);
+    setTotal(conFiltros.length);
+  }, [catalogProducts, search, selectedCategory, seleccion, enFavoritos, favoritos]);
 
   useEffect(() => {
     setPage(1);
   }, [categorySlug]);
+
+  // "Ver" del aviso de favoritos (o la pestaña): se cierra la ficha y se baja/sube hasta la lista
+  // (espera a que cargue el catálogo, si no la lista todavía no está en su lugar)
+  useEffect(() => {
+    if (!enFavoritos) return;
+    setSheetProduct(null);
+    if (loading) return;
+    const t = window.setTimeout(() => {
+      const inicio = filtrosRef.current ?? listaRef.current;
+      if (!inicio) return;
+      const destino = window.scrollY + inicio.getBoundingClientRect().top - headerHeight - 8;
+      if (Math.abs(window.scrollY - destino) > 1) window.scrollTo({ top: Math.max(0, destino), behavior: 'smooth' });
+      // En teléfono la pestaña queda a la derecha: se desliza la fila hasta verla
+      const pestana = filtrosRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+      const fila = pestana?.parentElement;
+      if (pestana && fila) fila.scrollTo({ left: pestana.offsetLeft - fila.offsetLeft - 16, behavior: 'smooth' });
+    }, 250);
+    return () => window.clearTimeout(t);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enFavoritos, loading]);
 
   useEffect(() => {
     if (!fullProducts) return;
@@ -209,10 +364,94 @@ export default function Hero() {
 
   // not exposing categories selector on the public Hero
 
+  useEffect(() => {
+    const header = document.querySelector('header');
+    if (!header) return;
+    const medir = () => setHeaderHeight(header.getBoundingClientRect().height);
+    medir();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(medir);
+    ro.observe(header);
+    return () => ro.disconnect();
+  }, []);
+
+  // ¿Hay perfumes con ficha para armar el Set toda ocasión? (si no, no se muestra nada del set)
+  const conSet = useMemo(() => haySet(catalogProducts), [catalogProducts]);
+
+  // Filtros rápidos: solo los que tienen perfumes. Primero el botón del set, luego Todos / Hombre / Mujer.
+  const filtrosRapidos = (() => {
+    const slugsDe = (p: Product) => (p.categories && p.categories.length > 0 ? p.categories : [p.category || '']).map(slugifyCategory);
+    const lista: { slug: string; label: string; set?: boolean }[] = [{ slug: 'all', label: 'Todos' }];
+    if (catalogProducts.some((p) => slugsDe(p).includes('hombre'))) lista.push({ slug: 'hombre', label: 'Hombre' });
+    if (catalogProducts.some((p) => slugsDe(p).includes('mujer'))) lista.push({ slug: 'mujer', label: 'Mujer' });
+    if (conSet) lista.unshift({ slug: 'set', label: 'Set toda ocasión', set: true });
+    // "♥ Mis favoritos (n)": solo si hay alguno (o si ya se está viendo esa pestaña)
+    // (cuenta solo los que siguen en la tienda: un perfume ocultado del catálogo no se cuenta)
+    const nFav = catalogProducts.filter((p) => favoritos.has(p.id)).length;
+    // Va de primera para que en el teléfono se vea sin deslizar la fila
+    if (nFav > 0 || enFavoritos) lista.unshift({ slug: SLUG_FAVORITOS, label: `♥ Mis favoritos${nFav ? ` (${nFav})` : ''}` });
+    return lista.length > 1 ? lista : [];
+  })();
+
+  // Familia / momento elegidos en "Filtros": se guardan en la dirección (sin volver arriba)
+  function cambiarFiltros(nueva: SeleccionFiltros) {
+    const params = new URLSearchParams(searchParams);
+    if (nueva.familias.length) params.set('familia', nueva.familias.join(',')); else params.delete('familia');
+    if (nueva.momentos.length) params.set('momento', nueva.momentos.join(',')); else params.delete('momento');
+    setSearchParams(params, { replace: true, state: { keepScroll: true } });
+    setPage(1);
+  }
+
+  function elegirFiltro(slug: string) {
+    // keepScroll: no volver arriba de la página, el cliente sigue en la lista.
+    // Se conservan los filtros de familia y momento (?familia=...&momento=...).
+    const filtros = new URLSearchParams();
+    if (paramFamilia) filtros.set('familia', paramFamilia);
+    if (paramMomento) filtros.set('momento', paramMomento);
+    const query = filtros.toString() ? `?${filtros.toString()}` : '';
+    navigate(`${slug === 'all' ? '/' : `/categoria/${slug}`}${query}`, { state: { keepScroll: true } });
+    setPage(1);
+    subirALaLista();
+  }
+
+  // Cambiar de página en el paginado y subir al inicio de la lista
+  function irAPagina(numero: number) {
+    setPage(numero);
+    subirALaLista();
+  }
+
+  // Si el cliente ya bajó por la lista, volver a su inicio (mostrando los filtros Todos/Hombre/Mujer).
+  // Se calcula después de que la página se actualiza, porque los textos de arriba pueden cambiar.
+  function subirALaLista() {
+    window.setTimeout(() => {
+      const inicio = filtrosRef.current ?? listaRef.current;
+      if (!inicio) return;
+      const destino = window.scrollY + inicio.getBoundingClientRect().top - headerHeight - 8;
+      if (window.scrollY > destino + 1) window.scrollTo({ top: Math.max(0, destino), behavior: 'smooth' });
+    }, 60);
+  }
+
+  // Agregar desde la ventana: la foto vuela al carrito y luego se suma
+  function handleAddFromSheet(item: Product, foto: HTMLImageElement | null) {
+    // Si ya no alcanza la esencia, se avisa antes de que la foto "vuele" al carrito
+    const aviso = avisoSinEsencia(cartItems, item, 1);
+    if (aviso) { toast.error(aviso); return; }
+    const espera = volarAlCarrito(foto?.currentSrc || getImageUrl(item), foto ? foto.getBoundingClientRect() : null);
+    window.setTimeout(() => handleAddToCart(item), espera);
+  }
+
   function handleAddToCart(product: Product) {
-    addItem(product, 1);
+    const aviso = addItem(product, 1);
+    if (aviso) { toast.error(aviso); return; }
     setCartPulseKey((prev) => prev + 1);
     toast.success(`${product.name} agregado al carrito`);
+  }
+
+  // Perfumes agotados en el carrito: no se puede enviar hasta quitarlos
+  function hayAgotadosEnCarrito() {
+    if (!cartItems.some((it) => (it.product as any)?.agotado)) return false;
+    toast.error('Hay perfumes agotados en tu carrito', { description: 'Quítalos (✕) para poder enviar el pedido.' });
+    return true;
   }
 
   function handleCheckout() {
@@ -220,6 +459,8 @@ export default function Hero() {
       toast('El carrito está vacío');
       return;
     }
+    if (faltan7ml > 0) { toast.error(avisoSieteMl(faltan7ml)); return; }
+    if (hayAgotadosEnCarrito()) return;
     setIsCheckoutOpen(true);
   }
 
@@ -229,11 +470,44 @@ export default function Hero() {
 
   const subtotalCarrito = cartItems.reduce((s, it) => s + (precioUnitario(it) * Number(it.qty || 0)), 0);
 
-  const descuentoCupon = cuponAplicado
+  const descuentoCuponPosible = cuponAplicado
     ? Math.round(subtotalCarrito * (Number(cuponAplicado.descuento_porcentaje || 0) / 100) * 100) / 100
     : 0;
 
-  const totalCarrito = Math.max(0, Math.round((subtotalCarrito - descuentoCupon) * 100) / 100);
+  // Descuento al mayor: solo perfumes de los tamaños configurados. Con cupón se aplica el mayor de los dos.
+  const mayor = calcularDescuentoMayor(
+    cartItems.map((it) => ({
+      nombre: (it.product as any)?.tamano?.nombre ?? (it.product as any)?.formula?.nombre,
+      cantidad: Number(it.qty || 0),
+      precio: precioUnitario(it),
+    })),
+    configMayor,
+  );
+  // Mínimo de 4 perfumes de 7 ml cuando no hay ninguno de 30 ml o más
+  const faltan7ml = faltanSieteMl(cartItems.map((it) => ({
+    nombre: (it.product as any)?.tamano?.nombre ?? (it.product as any)?.formula?.nombre,
+    cantidad: Number(it.qty || 0),
+  })));
+  const descuentoElegido = elegirDescuento(descuentoCuponPosible, mayor.descuento);
+  const descuentoCupon = descuentoElegido === 'cupon' ? descuentoCuponPosible : 0;
+  const descuentoMayor = descuentoElegido === 'mayor' ? mayor.descuento : 0;
+  const textoDescuento = descuentoElegido === 'mayor'
+    ? `Descuento al mayor ${mayor.porcentaje}% aplicado`
+    : descuentoElegido === 'cupon' ? `Cupón ${cuponAplicado?.codigo} aplicado` : undefined;
+
+  // Tamaños que cuentan y que de verdad se venden hoy (si 60 ml no está a la venta, no se menciona)
+  const tamanosEnVenta = new Set<number>();
+  catalogProducts.forEach((p) => ((p.tamanos || p.formulas || []) as any[]).forEach((t: any) => {
+    const ml = mlDe(t?.nombre);
+    if (ml != null) tamanosEnVenta.add(ml);
+  }));
+  const tamanosMayor = (configMayor?.tamanos_ml || []).map(Number).filter((ml) => tamanosEnVenta.size === 0 || tamanosEnVenta.has(ml)).sort((a, b) => a - b);
+  const tamanosTexto = tamanosMayor.length === 0 ? ''
+    : tamanosMayor.length === 1 ? `${tamanosMayor[0]} ml`
+    : `${tamanosMayor.slice(0, -1).join(', ')} y ${tamanosMayor[tamanosMayor.length - 1]} ml`;
+  const mostrarMayor = Boolean(configMayor?.activo && configMayor.niveles.length > 0);
+
+  const totalCarrito = Math.max(0, Math.round((subtotalCarrito - descuentoCupon - descuentoMayor) * 100) / 100);
 
   const formatMonto = (valor: number) => {
     const monto = Number(valor) || 0;
@@ -277,6 +551,7 @@ export default function Hero() {
     setCuponAplicado(null);
     setCuponCodigo('');
     setCuponError('');
+    setCuponAbierto(false);
   }
 
   function vaciarCarrito() {
@@ -286,74 +561,40 @@ export default function Hero() {
   }
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-gray-50 via-gray-100 to-gray-50 relative overflow-hidden">
-      {/* Decorative elements */}
-      <div className="absolute inset-0 overflow-hidden pointer-events-none">
-        <div className="absolute -right-20 -top-20 w-96 h-96 bg-primary-100 rounded-full mix-blend-multiply filter blur-3xl opacity-20"></div>
-        <div className="absolute -left-20 -bottom-20 w-96 h-96 bg-amber-100 rounded-full mix-blend-multiply filter blur-3xl opacity-20"></div>
-        <div className="absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 w-3/4 h-3/4 bg-gradient-radial from-primary-100 to-transparent rounded-full opacity-10"></div>
-      </div>
+    <div className="min-h-screen bg-mirra-fondo relative overflow-x-clip">
 
       <Header cartItemsCount={count} cartPulseKey={cartPulseKey} onCartClick={() => setIsCartOpen(true)} />
 
-      <section className="relative z-10 px-4 sm:px-6 pt-32 sm:pt-32">
-        <div className="max-w-7xl mx-auto pb-12 sm:pb-20 md:pb-28 text-center">
-          <div className="inline-block px-3 sm:px-4 py-1.5 sm:py-2 mb-3 sm:mb-4 bg-primary-50 text-primary-700 text-xs sm:text-sm font-medium rounded-full border border-primary-100 uppercase tracking-wide">
-            {selectedCategory === 'all'
-              ? 'Colección 2026'
-              : selectedCategory.split('-').join(' ')}
-          </div>
-          <h1 className="text-3xl sm:text-4xl md:text-5xl lg:text-6xl font-bold text-gray-900 font-bell-mt leading-tight mb-4 sm:mb-6">
-            Descubre la Esencia de la <span className="text-primary-600">Elegancia</span>
-          </h1>
-          <p className="text-base sm:text-lg text-gray-600 max-w-2xl mx-auto leading-relaxed px-2 sm:px-0">
-            {selectedCategory === 'all'
-              ? "Sumérgete en nuestra exclusiva colección de fragancias que capturan la esencia del lujo y la sofisticación."
-              : `Descubre nuestra selección exclusiva de ${selectedCategory.replace(/-/g, ' ')}.`}
-          </p>
-          <div className="mt-8 sm:mt-10 flex flex-col sm:flex-row items-center justify-center gap-3 sm:gap-4">
-            <a
-              href="#catalog"
-              className="w-full sm:w-auto px-6 sm:px-8 py-3 sm:py-4 bg-gradient-to-r from-primary-500 to-amber-600 text-white font-semibold rounded-lg shadow-lg hover:shadow-xl hover:shadow-primary-500/30 transition-all duration-300 transform hover:-translate-y-1 text-sm sm:text-base"
-            >
-              Explorar Colección
-            </a>
-            <Link
-              to="/about"
-              className="w-full sm:w-auto px-6 sm:px-8 py-3 sm:py-4 border-2 border-gray-200 bg-white/80 text-gray-700 font-medium rounded-lg hover:bg-white hover:border-primary-200 transition-all duration-300 backdrop-blur-sm text-sm sm:text-base text-center"
-            >
-              Nuestra Historia
-            </Link>
-          </div>
-        </div>
-      </section>
+      <PortadaCinta products={catalogProducts} selectedCategory={enFavoritos ? 'all' : selectedCategory} />
 
       {!loading && catalogProducts.length > 0 && (
-        <div className="relative z-10 py-8 sm:py-12 bg-gradient-to-b from-white/80 to-transparent">
-          <ProductCarousel products={catalogProducts} />
+        <div className="relative z-10">
+          <FeaturedShowcase products={catalogProducts} onAddToCart={handleAddFromSheet} />
         </div>
       )}
 
+      {!loading && conSet && <FranjaSetTodaOcasion productos={catalogProducts} />}
+
       <div id="catalog" className="max-w-7xl mx-auto px-4 sm:px-6 py-8 sm:py-12 relative z-10">
         <div className="text-center mb-8 sm:mb-12 px-2">
-          <h2 className="text-2xl sm:text-3xl font-bell-mt font-bold text-gray-800 mb-2 sm:mb-3 capitalize">
-            {selectedCategory === 'all' ? 'Nuestros Productos' : `Nuestros Productos - ${selectedCategory.split('-').join(' ')}`}
+          <h2 className="text-[26px] sm:text-4xl font-bell-mt font-normal text-mirra-tinta mb-2 sm:mb-3 capitalize">
+            {selectedCategory === 'all' ? 'Nuestros Productos' : enFavoritos ? 'Mis favoritos' : `Nuestros Productos - ${selectedCategory.split('-').join(' ')}`}
           </h2>
-          <div className="w-20 sm:w-24 h-0.5 sm:h-1 bg-gradient-to-r from-primary-500 to-amber-500 mx-auto rounded-full mb-4 sm:mb-6"></div>
-          <p className="text-gray-600 text-sm sm:text-base max-w-2xl mx-auto">
-            {categorySlug ? `Explora nuestra selección de ${categorySlug.replace(/-/g, ' ')}` : 'Descubre nuestra exclusiva colección de fragancias que capturan la esencia de la elegancia y el lujo.'}
+          <div className="w-11 h-px bg-mirra-oro mx-auto mb-4 sm:mb-5"></div>
+          <p className="text-mirra-suave text-[13px] sm:text-base leading-relaxed max-w-2xl mx-auto">
+            {enFavoritos ? 'Los perfumes que marcaste con el corazón. Se guardan en este teléfono.' : categorySlug ? `Explora nuestra selección de ${categorySlug.replace(/-/g, ' ')}` : 'Descubre nuestra exclusiva colección de fragancias que capturan la esencia de la elegancia y el lujo.'}
           </p>
         </div>
-        <div className="mb-8 sm:mb-12 flex flex-col md:flex-row md:items-center md:justify-between gap-4 sm:gap-6 bg-white/50 backdrop-blur-sm p-4 sm:p-6 rounded-xl sm:rounded-2xl shadow-sm border border-gray-100">
+        <div className="mb-5 sm:mb-8 flex flex-col md:flex-row md:items-center md:justify-center">
           <div className="w-full md:w-2/3">
             <div className="relative">
-              <Search className="absolute left-3 sm:left-4 top-1/2 -translate-y-1/2 w-4 h-4 sm:w-5 sm:h-5 text-gray-400" />
+              <Search className="absolute left-3.5 sm:left-4 top-1/2 -translate-y-1/2 w-4 h-4 sm:w-[18px] sm:h-[18px] text-[#a8a29e]" />
               <input
                 type="search"
                 value={search}
                 onChange={(e) => { setSearch(e.target.value); setPage(1); }}
-                placeholder="Buscar por nombre, marca o descripción..."
-                className="w-full pl-9 sm:pl-12 pr-4 sm:pr-6 py-2.5 sm:py-3.5 rounded-lg sm:rounded-xl bg-white border border-gray-200 text-base text-gray-800 placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-primary-300 focus:border-transparent transition-all duration-300 shadow-sm hover:shadow-md"
+                placeholder="Busca por nombre o perfume original"
+                className="w-full pl-10 sm:pl-12 pr-4 sm:pr-6 py-3 sm:py-3.5 rounded-xl bg-white border border-mirra-linea text-base text-mirra-tinta placeholder:text-[#a8a29e] focus:outline-none focus:border-[#cdbfae] focus:ring-2 focus:ring-mirra-crema focus:border-transparent transition-all duration-300 shadow-sm hover:shadow-md"
               />
             </div>
           </div>
@@ -361,19 +602,101 @@ export default function Hero() {
           {/* Category filter removed from Landing (Hero) */}
         </div>
 
+        <div ref={filtrosRef} className="mb-4 py-2.5">
+          <FiltrosTienda
+            base={baseFiltros}
+            seleccion={seleccion}
+            alCambiar={cambiarFiltros}
+            total={total ?? 0}
+            alVerResultados={subirALaLista}
+            alAbrirCerrar={setFiltrosAbiertos}
+          >
+          {filtrosRapidos.length > 0 && (
+            <div className="flex gap-2 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" role="tablist" aria-label="Filtrar perfumes">
+              {filtrosRapidos.map((f) => {
+                if (f.set) {
+                  return (
+                    <button
+                      key={f.slug}
+                      type="button"
+                      onClick={() => navigate(RUTA_SET)}
+                      className="shrink-0 rounded-full border border-mirra-oro bg-white px-4 py-2 text-sm font-semibold text-mirra-oro-osc transition hover:bg-mirra-fondo"
+                    >
+                      {f.label}
+                    </button>
+                  );
+                }
+                const activo = selectedCategory.toLowerCase() === f.slug;
+                return (
+                  <button
+                    key={f.slug}
+                    type="button"
+                    role="tab"
+                    aria-selected={activo}
+                    onClick={() => elegirFiltro(f.slug)}
+                    className={`shrink-0 rounded-full border px-4 py-2 text-sm font-semibold transition ${activo ? 'border-mirra-tinta bg-mirra-tinta text-white' : 'border-mirra-linea bg-white text-mirra-tinta hover:border-[#d6cfc5]'}`}
+                  >
+                    {f.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          </FiltrosTienda>
+        </div>
+
         {loading ? (
-          <div className="flex items-center justify-center h-64"><Loader2 className="w-10 h-10 sm:w-12 sm:h-12 text-copper-600 animate-spin" /></div>
+          <div className="flex items-center justify-center h-64"><Loader2 className="w-10 h-10 sm:w-12 sm:h-12 text-mirra-oro animate-spin" /></div>
+        ) : enFavoritos && products.length === 0 ? (
+          <div ref={listaRef} className="mx-auto max-w-sm px-4 py-12 text-center text-[13px] leading-relaxed text-mirra-suave sm:text-sm">
+            <Heart className="mx-auto mb-2 h-8 w-8 text-mirra-oro" strokeWidth={1.4} />
+            {!catalogProducts.some((p) => favoritos.has(p.id)) ? (
+              <>
+                <h3 className="mb-1.5 font-bell-mt text-[21px] font-normal text-mirra-tinta">Aún no tienes favoritos</h3>
+                Toca el corazón de un perfume para guardarlo aquí y encontrarlo rápido después.
+              </>
+            ) : (
+              // Tiene favoritos, pero la búsqueda o los Filtros los esconden
+              <>
+                <h3 className="mb-1.5 font-bell-mt text-[21px] font-normal text-mirra-tinta">Ningún favorito coincide</h3>
+                Prueba con otra búsqueda o quita los Filtros.
+              </>
+            )}
+          </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-6">
-            {products.map((p) => (
-              <ProductCard key={p.id} product={p} onAddToCart={handleAddToCart} openModalOnAdd={true} showStock={false} />
+          <div ref={listaRef} className="grid grid-cols-2 gap-3 sm:gap-5 md:grid-cols-3 lg:grid-cols-4">
+            {products.map((p, i) => (
+              <CatalogProductCard
+                key={p.id}
+                product={p}
+                tasa={tasaPublic}
+                index={i}
+                onOpen={(product, foto) => setSheetProduct({ product, foto })}
+              />
             ))}
           </div>
         )}
 
-        <div className="flex flex-col items-center justify-center mt-6 sm:mt-8 gap-4">
+        {conSet && (
+          <AvisoSetTodaOcasion productos={catalogProducts} bloqueado={isCartOpen || isCheckoutOpen || filtrosAbiertos || sheetProduct !== null || pedidoRecibido !== null} />
+        )}
+
+        {sheetProduct && (
+          <ProductQuickSheet
+            key={sheetProduct.product.id}
+            product={sheetProduct.product}
+            origen={sheetProduct.foto}
+            tasa={tasaPublic}
+            onClose={() => setSheetProduct(null)}
+            onAdd={handleAddFromSheet}
+            catalogo={catalogProducts}
+            onAbrir={(product) => setSheetProduct({ product, foto: null })}
+          />
+        )}
+
+        <div className={`flex-col items-center justify-center mt-6 sm:mt-8 gap-4 ${enFavoritos && !total ? 'hidden' : 'flex'}`}>
           {/* Info text */}
-          <div className="text-xs sm:text-sm text-copper-600 text-center">
+          <div className="text-xs sm:text-sm text-mirra-suave text-center">
             {total !== null ? `Mostrando página ${page} de ${Math.max(1, Math.ceil((total || 0) / perPage))} — ${total} productos` : ''}
           </div>
 
@@ -381,8 +704,8 @@ export default function Hero() {
           <div className="flex flex-wrap items-center justify-center gap-2">
             {/* Jump to first page */}
             <button
-              className="px-2 sm:px-3 py-1.5 text-xs sm:text-sm rounded-md border border-gray-300 bg-white hover:bg-gray-50 transition-colors disabled:opacity-30 disabled:cursor-not-allowed font-medium"
-              onClick={() => setPage(1)}
+              className="px-2 sm:px-3 py-1.5 text-xs sm:text-sm rounded-lg border border-mirra-linea bg-white text-mirra-tinta/80 hover:border-[#d6cfc5] transition-colors disabled:opacity-30 disabled:cursor-not-allowed font-medium"
+              onClick={() => irAPagina(1)}
               disabled={page === 1}
               title="Ir a la primera página"
             >
@@ -391,8 +714,8 @@ export default function Hero() {
 
             {/* Previous page */}
             <button
-              className="px-3 sm:px-4 py-1.5 text-xs sm:text-sm rounded-md border border-gray-300 bg-white hover:bg-gray-50 transition-colors disabled:opacity-30 disabled:cursor-not-allowed font-medium"
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              className="px-3 sm:px-4 py-1.5 text-xs sm:text-sm rounded-lg border border-mirra-linea bg-white text-mirra-tinta/80 hover:border-[#d6cfc5] transition-colors disabled:opacity-30 disabled:cursor-not-allowed font-medium"
+              onClick={() => irAPagina(Math.max(1, page - 1))}
               disabled={page === 1}
             >
               ← Anterior
@@ -417,15 +740,15 @@ export default function Hero() {
                 pageNumbers.push(
                   <button
                     key={1}
-                    onClick={() => setPage(1)}
-                    className="hidden sm:flex w-8 h-8 items-center justify-center text-xs sm:text-sm rounded-md border border-gray-300 bg-white hover:bg-gray-50 transition-colors font-medium"
+                    onClick={() => irAPagina(1)}
+                    className="hidden sm:flex w-8 h-8 items-center justify-center text-xs sm:text-sm rounded-lg border border-mirra-linea bg-white text-mirra-tinta/80 hover:border-[#d6cfc5] transition-colors font-medium"
                   >
                     1
                   </button>
                 );
                 if (startPage > 2) {
                   pageNumbers.push(
-                    <span key="ellipsis-start" className="hidden sm:inline px-2 text-gray-400">...</span>
+                    <span key="ellipsis-start" className="hidden sm:inline px-2 text-[#a8a29e]">...</span>
                   );
                 }
               }
@@ -435,10 +758,10 @@ export default function Hero() {
                 pageNumbers.push(
                   <button
                     key={i}
-                    onClick={() => setPage(i)}
-                    className={`w-8 h-8 flex items-center justify-center text-xs sm:text-sm rounded-md border transition-all font-medium ${i === page
-                      ? 'bg-gradient-to-r from-primary-500 to-amber-600 text-white border-primary-600 shadow-md scale-110'
-                      : 'border-gray-300 bg-white hover:bg-gray-50 hover:border-primary-300'
+                    onClick={() => irAPagina(i)}
+                    className={`w-8 h-8 flex items-center justify-center text-xs sm:text-sm rounded-lg border transition-all font-medium ${i === page
+                      ? 'bg-mirra-tinta text-white border-mirra-tinta'
+                      : 'border-mirra-linea bg-white text-mirra-tinta/80 hover:border-[#d6cfc5]'
                       }`}
                   >
                     {i}
@@ -450,14 +773,14 @@ export default function Hero() {
               if (endPage < totalPages) {
                 if (endPage < totalPages - 1) {
                   pageNumbers.push(
-                    <span key="ellipsis-end" className="hidden sm:inline px-2 text-gray-400">...</span>
+                    <span key="ellipsis-end" className="hidden sm:inline px-2 text-[#a8a29e]">...</span>
                   );
                 }
                 pageNumbers.push(
                   <button
                     key={totalPages}
-                    onClick={() => setPage(totalPages)}
-                    className="hidden sm:flex w-8 h-8 items-center justify-center text-xs sm:text-sm rounded-md border border-gray-300 bg-white hover:bg-gray-50 transition-colors font-medium"
+                    onClick={() => irAPagina(totalPages)}
+                    className="hidden sm:flex w-8 h-8 items-center justify-center text-xs sm:text-sm rounded-lg border border-mirra-linea bg-white text-mirra-tinta/80 hover:border-[#d6cfc5] transition-colors font-medium"
                   >
                     {totalPages}
                   </button>
@@ -469,8 +792,8 @@ export default function Hero() {
 
             {/* Next page */}
             <button
-              className="px-3 sm:px-4 py-1.5 text-xs sm:text-sm rounded-md border border-gray-300 bg-white hover:bg-gray-50 transition-colors disabled:opacity-30 disabled:cursor-not-allowed font-medium"
-              onClick={() => setPage((p) => p + 1)}
+              className="px-3 sm:px-4 py-1.5 text-xs sm:text-sm rounded-lg border border-mirra-linea bg-white text-mirra-tinta/80 hover:border-[#d6cfc5] transition-colors disabled:opacity-30 disabled:cursor-not-allowed font-medium"
+              onClick={() => irAPagina(page + 1)}
               disabled={total !== null && page >= Math.max(1, Math.ceil((total || 0) / perPage))}
             >
               Siguiente →
@@ -478,10 +801,10 @@ export default function Hero() {
 
             {/* Jump to last page */}
             <button
-              className="px-2 sm:px-3 py-1.5 text-xs sm:text-sm rounded-md border border-gray-300 bg-white hover:bg-gray-50 transition-colors disabled:opacity-30 disabled:cursor-not-allowed font-medium"
+              className="px-2 sm:px-3 py-1.5 text-xs sm:text-sm rounded-lg border border-mirra-linea bg-white text-mirra-tinta/80 hover:border-[#d6cfc5] transition-colors disabled:opacity-30 disabled:cursor-not-allowed font-medium"
               onClick={() => {
                 const totalPages = Math.max(1, Math.ceil((total || 0) / perPage));
-                setPage(totalPages);
+                irAPagina(totalPages);
               }}
               disabled={total !== null && page >= Math.max(1, Math.ceil((total || 0) / perPage))}
               title="Ir a la última página"
@@ -497,7 +820,7 @@ export default function Hero() {
         target="_blank"
         rel="noopener noreferrer"
         aria-label="Hablar con Mirra Perfumería por WhatsApp"
-        className="catalog-whatsapp group fixed bottom-5 right-4 sm:bottom-7 sm:right-7 z-40 inline-flex items-center gap-2 rounded-full border border-white/70 bg-gradient-to-r from-primary-500 to-amber-600 px-3 py-3 text-sm font-semibold text-white shadow-[0_10px_28px_rgba(158,108,57,0.28)] transition-all duration-300 hover:-translate-y-1 hover:from-primary-600 hover:to-amber-700 hover:shadow-[0_14px_32px_rgba(158,108,57,0.36)] active:translate-y-0 focus:outline-none focus:ring-4 focus:ring-primary-300/40"
+        className="catalog-whatsapp group fixed bottom-5 right-4 sm:bottom-7 sm:right-7 z-40 inline-flex items-center gap-2 rounded-full border border-white/20 bg-mirra-tinta px-3 py-3 text-sm font-semibold text-white shadow-[0_8px_22px_rgba(0,0,0,0.22)] transition-all duration-300 hover:-translate-y-1 hover:from-primary-600 hover:to-amber-700 hover:shadow-[0_14px_32px_rgba(158,108,57,0.36)] active:translate-y-0 focus:outline-none focus:ring-4 focus:ring-primary-300/40"
       >
         <MessageCircle className="h-5 w-5" strokeWidth={2.2} aria-hidden="true" />
         <span className="max-w-0 overflow-hidden whitespace-nowrap opacity-0 transition-all duration-300 group-hover:max-w-40 group-hover:opacity-100 group-focus-visible:max-w-40 group-focus-visible:opacity-100">
@@ -510,77 +833,178 @@ export default function Hero() {
           {/* Backdrop with fade effect */}
           <div
             className="fixed inset-0 bg-gray-900/60 backdrop-blur-sm transition-opacity"
-            onClick={() => setIsCartOpen(false)}
+            onClick={() => { setIsCartOpen(false); setIsCheckoutOpen(false); }}
           />
 
           {/* Slide-over panel */}
-          <div className="relative w-full max-w-md bg-white shadow-2xl flex flex-col h-full transform transition-transform duration-300 ease-out animate-in slide-in-from-right">
+          <div className={`relative w-full bg-white shadow-2xl flex flex-col h-full transform transition-all duration-300 ease-out animate-in slide-in-from-right ${isCheckoutOpen ? 'max-w-lg bg-site' : 'max-w-md'}`}>
 
             {/* Header fixed */}
-            <div className="flex items-center justify-between px-6 py-4 border-b border-gray-100 bg-gradient-to-r from-white to-gray-50 z-10 sticky top-0">
-              <h2 className="text-xl font-bold font-bell-mt text-gray-800 flex items-center gap-2">
-                Tu Carrito
-                <span className="text-sm font-sans font-normal text-gray-500 bg-gray-100 px-2 py-0.5 rounded-full">
-                  {cartItems.reduce((acc, item) => acc + item.qty, 0)} items
-                </span>
+            <div className={`flex items-center justify-between px-6 py-4 border-b z-10 sticky top-0 ${isCheckoutOpen ? 'border-mirra-linea bg-white text-mirra-tinta' : 'border-mirra-linea bg-white'}`}>
+              <h2 className={`text-xl font-normal font-bell-mt flex items-center gap-2 text-mirra-tinta`}>
+                {isCheckoutOpen ? (
+                  <span>
+                    Finalizar Compra
+                    <span className="mt-1 block font-sans text-xs font-normal text-mirra-suave">
+                      {isCheckoutOpen ? 'Indica cómo deseas recibir tu pedido.' : deliveryReview ? 'Revisa los productos y confirma tu método de entrega.' : ''}
+                    </span>
+                  </span>
+                ) : 'Tu Carrito'}
+                {!isCheckoutOpen && (
+                  <span className="text-sm font-sans font-normal text-mirra-suave bg-mirra-crema px-2 py-0.5 rounded-full">
+                    {cartItems.reduce((acc, item) => acc + item.qty, 0)} items
+                  </span>
+                )}
               </h2>
-              <button
-                onClick={() => setIsCartOpen(false)}
-                className="p-2 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-full transition-colors"
-                aria-label="Cerrar carrito"
-              >
-                <X className="w-6 h-6" />
-              </button>
+              <div className="flex items-center gap-1">
+                {/* Teléfono: "Vaciar" arriba (abajo solo quedan el total y el botón) */}
+                {!isCheckoutOpen && cartItems.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={vaciarCarrito}
+                    className="mr-1 rounded-md px-1.5 py-1 text-[12.5px] text-mirra-suave underline underline-offset-[3px] transition-colors hover:text-red-600 sm:hidden"
+                  >
+                    Vaciar
+                  </button>
+                )}
+                {isCheckoutOpen && (
+                  <button
+                    onClick={() => setIsCheckoutOpen(false)}
+                    className="rounded-full p-2 text-mirra-suave transition-colors hover:bg-mirra-crema hover:text-mirra-tinta"
+                    aria-label="Volver al carrito"
+                  >
+                    <ArrowLeft className="h-5 w-5" />
+                  </button>
+                )}
+                <button
+                  onClick={() => { setIsCartOpen(false); setIsCheckoutOpen(false); }}
+                  className={`rounded-full p-2 transition-colors text-mirra-suave hover:bg-mirra-crema hover:text-mirra-tinta`}
+                  aria-label="Cerrar carrito"
+                >
+                  <X className="w-6 h-6" />
+                </button>
+              </div>
             </div>
 
             {/* Content Area - Scrollable */}
-            <div className="flex-1 overflow-y-auto px-6 py-6 scrollbar-thin scrollbar-thumb-gray-300">
+            <div             className={`flex-1 overflow-y-auto overscroll-contain scrollbar-thin scrollbar-thumb-[#d6cfc5] ${isCheckoutOpen ? 'bg-site px-3 py-4' : 'px-6 py-6'}`}>
+              <CheckoutModal
+                open
+                visible={isCheckoutOpen}
+                inline
+                items={cartItems}
+                couponCode={cuponAplicado?.codigo}
+                discountLabel={textoDescuento}
+                cartTotal={totalCarrito}
+                formatPrice={formatMonto}
+                onUpdateQty={updateQty}
+                onRemoveItem={removeItem}
+                confirmRequest={confirmOrderRequest}
+                editDeliveryRequest={editDeliveryRequest}
+                initialDelivery={deliveryReview}
+                onReview={(review) => {
+                  setDeliveryReview(review);
+                  setIsCheckoutOpen(false);
+                }}
+                onSubmittingChange={setCheckoutSubmitting}
+                onClose={() => setIsCheckoutOpen(false)}
+                onSuccess={(resultado) => {
+                  if (resultado?.whatsappUrl) setPedidoRecibido(resultado);
+                  clear();
+                  quitarCupon();
+                  setDeliveryReview(null);
+                  setIsCartOpen(false);
+                  setIsCheckoutOpen(false);
+                  setNombreCliente('');
+                  setTelefonoCliente('');
+                  setCedulaCliente('');
+                  setTipoDocumento('V');
+                  setClienteId(null);
+                  setClienteExistente(false);
+                  setDocumentoConsultado(false);
+                }}
+              />
+              <div className={isCheckoutOpen ? 'hidden' : ''}>
               {cartItems.length === 0 ? (
                 <div className="h-full flex flex-col items-center justify-center text-center space-y-4 opacity-60">
-                  <div className="bg-gray-100 p-6 rounded-full">
-                    <Search className="w-12 h-12 text-gray-400" />
+                  <div className="bg-mirra-crema p-6 rounded-full">
+                    <Search className="w-12 h-12 text-[#a8a29e]" />
                   </div>
                   <div>
-                    <p className="text-lg font-medium text-gray-900">Tu carrito está vacío</p>
-                    <p className="text-sm text-gray-500 max-w-xs mx-auto mt-1">¡Explora nuestra colección y encuentra tu fragancia ideal!</p>
+                    <p className="text-lg font-medium text-mirra-tinta">Tu carrito está vacío</p>
+                    <p className="text-sm text-mirra-suave max-w-xs mx-auto mt-1">¡Explora nuestra colección y encuentra tu fragancia ideal!</p>
                   </div>
                   <button
                     onClick={() => setIsCartOpen(false)}
-                    className="mt-4 px-6 py-2 bg-gray-900 text-white rounded-lg hover:bg-gray-800 transition-colors text-sm font-medium"
+                    className="mt-4 px-6 py-2 bg-mirra-tinta text-white rounded-lg hover:bg-black transition-colors text-sm font-medium"
                   >
                     Ver Productos
                   </button>
                 </div>
               ) : (
-                <div className="space-y-6 pb-20"> {/* pb-20 for extra scroll space */}
+                <div className="space-y-4 pb-20"> {/* pb-20 for extra scroll space */}
+                  {deliveryReview && (
+                    <>
+                    <section className="rounded-xl border border-mirra-linea bg-white px-3 py-2" aria-label="Paso 2 de 2">
+                      <p className="text-xs font-semibold uppercase tracking-wide text-[#806747]">Paso 2 de 2 · Revisión</p>
+                      <p className="mt-0.5 text-xs text-[#57534e]">Verifica productos y entrega antes de confirmar.</p>
+                    </section>
+                    <section className="rounded-xl border border-mirra-linea bg-mirra-fondo px-3 py-2.5" aria-label="Método de entrega seleccionado">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-[10px] font-semibold uppercase leading-tight tracking-wide text-[#806747]">Entrega elegida</p>
+                          <p className="mt-0.5 text-sm font-semibold leading-tight text-mirra-tinta">{deliveryReview.method}</p>
+                          <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5">
+                            {deliveryReview.details.map((detail, index) => (
+                              <p key={`${index}-${detail}`} className="break-words text-xs leading-snug text-[#57534e]">{detail}</p>
+                            ))}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditDeliveryRequest((request) => request + 1);
+                            setIsCheckoutOpen(true);
+                          }}
+                          className="shrink-0 rounded-lg px-1.5 py-0.5 text-xs font-medium text-[#806747] underline underline-offset-2"
+                        >
+                          Editar
+                        </button>
+                      </div>
+                    </section>
+                    </>
+                  )}
+                  {mostrarMayor && configMayor && (
+                    <BarraDescuentoMayor
+                      config={configMayor}
+                      mayor={mayor}
+                      tamanosTexto={tamanosTexto}
+                      ganaCupon={descuentoElegido === 'cupon' && mayor.descuento > 0}
+                    />
+                  )}
                   {/* Cart Items List */}
-                  <div className="space-y-4">
-                    {cartItems.map((it) => {
+                  {(() => {
+                    const { sets, sueltos } = agruparPorSet(cartItems, (it) => it.product.set_etiqueta, (it) => it.product.set_total);
+                    const precioLinea = (it: CartItem) => Number(it.product.precio_snapshot ?? it.product.price ?? it.product.precio_venta ?? 0) * (it.qty || 1);
+                    const fila = (it: CartItem, momento?: { num: string; texto: string }) => {
                       const base = Number((it.product as any).precio_snapshot ?? it.product.price ?? it.product.precio_venta ?? 0);
                       const useConv = tasaPublic && typeof tasaPublic.monto === 'number' && tasaPublic.monto > 0;
                       const priceDisplay = useConv
                         ? `${tasaPublic.simbolo || 'USD'} ${Number(base * Number(tasaPublic.monto)).toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
                         : `$${Number(base).toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
-                      const displayTamano = (it.product as any)?.tamano_nombre ?? (it.product as any)?.tamano?.nombre ?? (it.product as any)?.tamano_nombre;
+                      const nombreTamano = (it.product as any)?.tamano_nombre ?? (it.product as any)?.tamano?.nombre ?? (it.product as any)?.tamano_nombre;
+                      // Solo el tamaño ("30 ml"), no el nombre completo de la presentación
+                      const displayTamano = nombreTamano ? presentationLabel(String(nombreTamano)) : null;
 
                       return (
-                        <div key={it.key} className="group relative flex gap-4 bg-white p-3 rounded-xl border border-gray-100 shadow-sm hover:shadow-md transition-shadow">
+                        <div key={it.key} className="group relative flex gap-4 bg-white p-3 rounded-xl border border-mirra-linea shadow-sm hover:shadow-md transition-shadow">
                           {/* Product Image */}
-                          <div className="relative w-20 h-20 bg-gray-50 rounded-lg overflow-hidden shrink-0 border border-gray-100">
-                            <img
-                              src={getImageUrl(it.product)}
-                              alt={it.product.name}
-                              className="w-full h-full object-cover mix-blend-multiply group-hover:scale-105 transition-transform duration-500"
-                              onError={(e) => {
-                                const t = e.currentTarget as HTMLImageElement;
-                                t.onerror = null;
-                                // Usar una imagen aleatoria del asset folder como fallback
-                                const fallbackImages = ['/asset/muestra1.jpeg', '/asset/muestra2.jpeg', '/asset/muestra3.jpeg', '/asset/muestra4.jpeg'];
-                                const randomFallback = fallbackImages[Math.floor(Math.random() * fallbackImages.length)];
-                                t.src = randomFallback;
-                                console.error('[Hero Cart] image load failed, using fallback:', t.src);
-                              }}
+                          <div className="relative w-20 h-20 bg-mirra-fondo rounded-lg overflow-hidden shrink-0 border border-mirra-linea">
+                            <FotoProducto
+                              product={it.product}
+                              ml={mlDeNombre((it.product as any)?.tamano?.nombre)}
+                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
                             />
                           </div>
 
@@ -588,57 +1012,124 @@ export default function Hero() {
                           <div className="flex-1 min-w-0 flex flex-col justify-between">
                             <div>
                               <div className="flex justify-between items-start gap-2">
-                                <h3 className="text-sm font-semibold text-gray-900 line-clamp-2 leading-tight">
-                                  {it.product.name}
+                                <div className="min-w-0">
+                                {momento && (
+                                  <p className="text-[10.5px] font-semibold uppercase tracking-[0.14em] text-[#57534e]">
+                                    <span className="mr-1 font-bell-mt text-xs normal-case tracking-normal text-[#b08a57]">{momento.num}</span>{momento.texto}
+                                  </p>
+                                )}
+                                <h3 className="text-sm font-semibold text-mirra-tinta line-clamp-2 leading-tight">
+                                  {nombreTienda(it.product)}
                                 </h3>
+                                {/* Hasta 2 renglones; solo con nombre Mirra (sin él, el nombre ya es el del original) */}
+                                {it.product?.ficha?.nombre_mirra?.trim() && it.product.ficha.inspirado_en?.trim() && (
+                                  <p className="mt-0.5 line-clamp-2 text-[11px] leading-tight text-mirra-suave">Inspirado en {it.product.ficha.inspirado_en.trim()}</p>
+                                )}
+                                </div>
                                 <button
                                   onClick={() => removeItem(it.key)}
-                                  className="text-gray-300 hover:text-red-500 p-1 -mt-1 -mr-1 rounded-md hover:bg-red-50 transition-colors"
+                                  className="text-[#d6cfc5] hover:text-red-500 p-1 -mt-1 -mr-1 rounded-md hover:bg-red-50 transition-colors"
                                   title="Eliminar producto"
                                 >
                                   <X className="w-4 h-4" />
                                 </button>
                               </div>
-                              {displayTamano && <p className="text-xs text-gray-500 mt-0.5">{displayTamano}</p>}
+                              {displayTamano && <p className="text-xs text-mirra-suave mt-0.5">{displayTamano}</p>}
+                              {(it.product as any)?.agotado && (
+                                <p className="mt-1 inline-block rounded-full bg-mirra-tinta px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white">Agotado · quítalo</p>
+                              )}
                             </div>
 
                             <div className="flex items-end justify-between mt-2">
-                              <p className="text-sm font-bold text-copper-700">{priceDisplay}</p>
+                              <p className="text-sm font-bold text-mirra-tinta">{priceDisplay}</p>
 
                               {/* Quantity Controls */}
-                              <div className="flex items-center border border-gray-200 rounded-lg bg-gray-50 h-8">
+                              <div className="flex items-center border border-mirra-linea rounded-lg bg-mirra-fondo h-8">
                                 <button
-                                  className="px-2 h-full hover:bg-gray-200 text-gray-600 rounded-l-lg transition-colors flex items-center justify-center active:bg-gray-300"
+                                  className="px-2 h-full hover:bg-mirra-crema text-[#57534e] rounded-l-lg transition-colors flex items-center justify-center active:bg-[#e7ded2]"
                                   onClick={() => updateQty(it.key, Math.max(1, (it.qty || 1) - 1))}
                                 >-</button>
                                 <input
                                   type="number"
                                   min={1}
                                   value={it.qty}
-                                  onChange={(e) => updateQty(it.key, Math.max(1, Number(e.target.value || 1)))}
-                                  className="w-8 text-center bg-transparent text-sm font-medium focus:outline-none appearance-none m-0 p-0"
+                                  onChange={(e) => { const aviso = updateQty(it.key, Math.max(1, Number(e.target.value || 1))); if (aviso) toast.error(aviso); }}
+                                  className="w-8 text-center bg-transparent text-base md:text-sm font-medium focus:outline-none appearance-none m-0 p-0"
                                 />
                                 <button
-                                  className="px-2 h-full hover:bg-gray-200 text-gray-600 rounded-r-lg transition-colors flex items-center justify-center active:bg-gray-300"
-                                  onClick={() => updateQty(it.key, (it.qty || 1) + 1)}
+                                  className="px-2 h-full hover:bg-mirra-crema text-[#57534e] rounded-r-lg transition-colors flex items-center justify-center active:bg-[#e7ded2]"
+                                  onClick={() => { const aviso = updateQty(it.key, (it.qty || 1) + 1); if (aviso) toast.error(aviso); }}
                                 >+</button>
                               </div>
                             </div>
                           </div>
                         </div>
                       );
-                    })}
-                  </div>
+                    };
+                    return (
+                      <div className="space-y-4">
+                        {sets.map((grupo) => {
+                          // Dentro del set: día, toda ocasión y noche, en ese orden
+                          const orden = (it: CartItem) => { const m = momentoDe(it.product); const i = MOMENTOS_SET.findIndex((x) => x.v === m); return i < 0 ? 9 : i; };
+                          const lineas = [...grupo.lineas].sort((a, b) => orden(a) - orden(b));
+                          return (
+                            <section key={grupo.etiqueta} className="rounded-2xl border border-[#ece6de] bg-[#faf8f5] p-2.5" aria-label={NOMBRE_SET[grupo.etiqueta]}>
+                              <div className="flex items-baseline justify-between px-1.5 pb-2 pt-1">
+                                <p className="text-[11.5px] font-bold uppercase tracking-[0.18em] text-[#57534e]">
+                                  {NOMBRE_SET[grupo.etiqueta]}
+                                  <span className="ml-2 text-xs font-normal normal-case tracking-normal text-[#78716c]">{lineas.length} perfumes</span>
+                                </p>
+                                <button
+                                  type="button"
+                                  onClick={() => lineas.forEach((it) => removeItem(it.key))}
+                                  className="text-xs text-[#78716c] underline underline-offset-[3px] hover:text-[#1c1917]"
+                                >
+                                  Quitar set
+                                </button>
+                              </div>
+                              <div className="space-y-2">
+                                {lineas.map((it) => {
+                                  const i = orden(it);
+                                  return fila(it, i < 3 ? { num: `0${i + 1}`, texto: ['Día', 'Toda ocasión', 'Noche'][i] } : undefined);
+                                })}
+                              </div>
+                              <div className="flex justify-between px-1.5 pb-0.5 pt-2.5 text-xs text-[#78716c]">
+                                <span>Subtotal del set</span>
+                                <span className="font-semibold text-[#1c1917]">{formatMonto(lineas.reduce((t, it) => t + precioLinea(it), 0))}</span>
+                              </div>
+                            </section>
+                          );
+                        })}
+                        {sets.length > 0 && sueltos.length > 0 && (
+                          <p className="px-1 pt-1 text-[11.5px] font-bold uppercase tracking-[0.18em] text-[#57534e]">Otros perfumes</p>
+                        )}
+                        {sueltos.map((it) => fila(it))}
+                      </div>
+                    );
+                  })()}
+
+                  {mostrarMayor && configMayor && mayor.siguiente && !deliveryReview && (
+                    <SugerenciasDescuentoMayor
+                      catalogo={catalogProducts}
+                      items={cartItems}
+                      config={configMayor}
+                      faltan={mayor.siguiente.faltan}
+                      abierto={isCartOpen}
+                      formatPrice={formatMonto}
+                      onAgregar={handleAddToCart}
+                    />
+                  )}
 
                   {/* Checkout Form */}
-                  {isCheckoutOpen && (
-                    <div className="mt-8 pt-6 border-t border-gray-100 animate-in fade-in slide-in-from-bottom-4 duration-500">
-                      <h3 className="text-sm font-bold text-gray-900 uppercase tracking-wider mb-4 flex items-center gap-2">
+                  {false && isCheckoutOpen && (
+                    <div className="mt-8 pt-6 border-t border-mirra-linea animate-in fade-in slide-in-from-bottom-4 duration-500">
+                      <h3 className="text-sm font-bold text-mirra-tinta uppercase tracking-wider mb-4 flex items-center gap-2">
                         <User className="w-4 h-4" /> Datos de Envío
                       </h3>
                       <form onSubmit={async (e) => {
                         e.preventDefault();
                         if (cartItems.length === 0) { toast('El carrito está vacío'); return; }
+                        if (hayAgotadosEnCarrito()) return;
                         if (!cedulaCliente.trim()) { toast.error('Ingrese el documento de identificación'); return; }
 
                         const documentoCompleto = `${tipoDocumento}-${cedulaCliente.trim()}`;
@@ -699,6 +1190,9 @@ export default function Hero() {
                           };
                         });
 
+                        // Etiqueta del set en cada línea (para mostrar el pedido agrupado)
+                        const etiquetasSet = etiquetasParaEnviar(cartItems, (it) => it.product.set_etiqueta, (it) => it.product.set_total);
+                        productosSnapshot.forEach((p, i) => { const e = etiquetasSet.get(cartItems[i]); if (e) Object.assign(p, { set_etiqueta: e }); });
                         const payload = {
                           cliente_id: clienteIdActual ?? undefined,
                           nombre_cliente: nombreClienteFinal,
@@ -749,7 +1243,7 @@ export default function Hero() {
                       }} className="space-y-4">
                         <div className="space-y-3">
                           <div>
-                            <label className="block text-xs font-semibold text-gray-700 mb-1 ml-1">Documento de identificación</label>
+                            <label className="block text-xs font-semibold text-[#44403c] mb-1 ml-1">Documento de identificación</label>
                             <div className="flex gap-2">
                               <select
                                 aria-label="Tipo de documento"
@@ -762,7 +1256,7 @@ export default function Hero() {
                                   setNombreCliente('');
                                   setTelefonoCliente('');
                                 }}
-                                className="w-20 px-2 py-2 bg-gray-50 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-copper-500 focus:bg-white transition-all"
+                                className="w-20 px-2 py-2 bg-mirra-fondo border border-mirra-linea rounded-lg text-base md:text-sm focus:outline-none focus:ring-2 focus:ring-[#e9dccb] focus:bg-white transition-all"
                               >
                                 <option value="V">V</option>
                                 <option value="J">J</option>
@@ -770,7 +1264,7 @@ export default function Hero() {
                                 <option value="E">E</option>
                               </select>
                               <div className="relative flex-1">
-                                <FileText className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                                <FileText className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[#a8a29e]" />
                                 <input
                                   type="text"
                                   inputMode="numeric"
@@ -785,52 +1279,52 @@ export default function Hero() {
                                     setTelefonoCliente('');
                                   }}
                                   onBlur={() => void buscarClientePorCedula(`${tipoDocumento}-${cedulaCliente}`)}
-                                  className="w-full pl-9 pr-4 py-2 bg-gray-50 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-copper-500 focus:bg-white transition-all"
+                                  className="w-full pl-9 pr-4 py-2 bg-mirra-fondo border border-mirra-linea rounded-lg text-base md:text-sm focus:outline-none focus:ring-2 focus:ring-[#e9dccb] focus:bg-white transition-all"
                                 />
                               </div>
                             </div>
-                            {buscandoCliente && <p className="mt-1 ml-1 text-xs text-gray-500">Consultando cliente...</p>}
+                            {buscandoCliente && <p className="mt-1 ml-1 text-xs text-mirra-suave">Consultando cliente...</p>}
                             {clienteExistente && <p className="mt-1 ml-1 text-xs text-green-600">¡Bienvenido de vuelta! Tu lealtad hace crecer la familia Mirra. Disfruta tu compra de hoy.</p>}
                           </div>
 
                           {documentoConsultado && !clienteExistente && <div>
-                            <label className="block text-xs font-semibold text-gray-700 mb-1 ml-1">Nombre Completo</label>
+                            <label className="block text-xs font-semibold text-[#44403c] mb-1 ml-1">Nombre Completo</label>
                             <div className="relative">
-                              <User className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                              <User className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[#a8a29e]" />
                               <input
                                 type="text"
                                 placeholder="Tu nombre"
                                 value={nombreCliente}
                                 onChange={(e) => setNombreCliente(e.target.value)}
-                                className="w-full pl-9 pr-4 py-2 bg-gray-50 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-copper-500 focus:bg-white transition-all"
+                                className="w-full pl-9 pr-4 py-2 bg-mirra-fondo border border-mirra-linea rounded-lg text-base md:text-sm focus:outline-none focus:ring-2 focus:ring-[#e9dccb] focus:bg-white transition-all"
                               />
                             </div>
                           </div>}
 
                           {clienteExistente && <div>
-                            <label className="block text-xs font-semibold text-gray-700 mb-1 ml-1">Nombre Completo</label>
+                            <label className="block text-xs font-semibold text-[#44403c] mb-1 ml-1">Nombre Completo</label>
                             <div className="relative">
-                              <User className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                              <User className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[#a8a29e]" />
                               <input
                                 type="text"
                                 value={nombreCliente}
                                 readOnly
-                                className="w-full pl-9 pr-4 py-2 bg-gray-100 border border-gray-200 rounded-lg text-sm text-gray-700"
+                                className="w-full pl-9 pr-4 py-2 bg-mirra-crema border border-mirra-linea rounded-lg text-base md:text-sm text-[#44403c]"
                               />
                             </div>
                           </div>}
 
                           {documentoConsultado && !clienteExistente && <div className="grid grid-cols-2 gap-3">
                             <div>
-                              <label className="block text-xs font-semibold text-gray-700 mb-1 ml-1">Teléfono</label>
+                              <label className="block text-xs font-semibold text-[#44403c] mb-1 ml-1">Teléfono</label>
                               <div className="relative">
-                                <Phone className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                                <Phone className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[#a8a29e]" />
                                 <input
                                   type="tel"
                                   placeholder="04129465465"
                                   value={telefonoCliente}
                                   onChange={(e) => setTelefonoCliente(e.target.value)}
-                                  className="w-full pl-9 pr-4 py-2 bg-gray-50 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-copper-500 focus:bg-white transition-all"
+                                  className="w-full pl-9 pr-4 py-2 bg-mirra-fondo border border-mirra-linea rounded-lg text-base md:text-sm focus:outline-none focus:ring-2 focus:ring-[#e9dccb] focus:bg-white transition-all"
                                 />
                               </div>
                             </div>
@@ -841,14 +1335,14 @@ export default function Hero() {
                           <button
                             type="button"
                             onClick={() => setIsCheckoutOpen(false)}
-                            className="flex-1 py-2.5 bg-white border border-gray-200 text-gray-700 rounded-lg hover:bg-gray-50 font-medium text-sm transition-colors"
+                            className="flex-1 py-2.5 bg-white border border-mirra-linea text-[#44403c] rounded-lg hover:bg-mirra-fondo font-medium text-sm transition-colors"
                           >
                             Cancelar
                           </button>
                           <button
                             type="submit"
                             disabled={checkoutLoading || checkoutSuccess}
-                            className={`flex-[2] py-2.5 rounded-lg text-gray-700 font-medium text-sm shadow-md flex items-center justify-center gap-2 transition-all ${checkoutSuccess
+                            className={`flex-[2] py-2.5 rounded-lg text-[#44403c] font-medium text-sm shadow-md flex items-center justify-center gap-2 transition-all ${checkoutSuccess
                               ? 'bg-green-600 hover:bg-green-700'
                               : 'bg-gradient-to-r from-copper-600 to-amber-600 hover:from-copper-700 hover:to-amber-700'
                               }`}
@@ -861,59 +1355,83 @@ export default function Hero() {
                   )}
                 </div>
               )}
+              </div>
             </div>
 
             {/* Footer with Total and Actions (Fixed at bottom) */}
-            {cartItems.length > 0 && (
-              <div className="border-t border-gray-100 bg-white p-6 shadow-[0_-4px_6px_-1px_rgba(0,0,0,0.05)] z-20 sticky bottom-0">
-                {/* Campo de cupón de descuento */}
-                <div className="mb-4">
+            {cartItems.length > 0 && !isCheckoutOpen && (
+              <div className="border-t border-mirra-linea bg-white px-4 pb-[calc(12px+env(safe-area-inset-bottom))] pt-2.5 shadow-[0_-6px_16px_rgba(40,30,20,0.05)] z-20 sticky bottom-0 sm:p-6">
+                {/* Teléfonos muy pequeños (menos de 360 px): menos relleno para que se vean más los perfumes del carrito */}
+                {/* Cupón: una sola línea; el campo se abre solo si el cliente lo toca */}
+                <div className="mb-2 sm:mb-3">
                   {cuponAplicado ? (
-                    <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-white">
-                          <Check className="w-4 h-4" />
-                        </span>
-                        <div className="min-w-0">
-                          <p className="truncate text-sm font-semibold text-emerald-800">
-                            Cupón {cuponAplicado.codigo} aplicado
-                          </p>
-                          <p className="text-xs text-emerald-700">
-                            -{cuponAplicado.descuento_porcentaje}% de descuento
-                            {cuponAplicado.colaborador_nombre ? ` · ${cuponAplicado.colaborador_nombre}` : ''}
-                          </p>
-                        </div>
+                    <div>
+                      <div className="flex items-center justify-between gap-2 rounded-lg bg-emerald-50 px-2.5 py-1.5">
+                        <p className="flex min-w-0 items-center gap-1.5 text-sm text-emerald-800">
+                          <Check className="h-4 w-4 shrink-0" />
+                          <span className="truncate">
+                            Cupón <strong>{cuponAplicado.codigo}</strong> −{cuponAplicado.descuento_porcentaje}%
+                          </span>
+                        </p>
+                        <button
+                          type="button"
+                          onClick={quitarCupon}
+                          className="-mr-1 shrink-0 rounded-md p-1 text-emerald-600 transition-colors hover:bg-emerald-100 hover:text-emerald-800"
+                          title="Quitar cupón"
+                          aria-label="Quitar cupón"
+                        >
+                          <X className="h-4 w-4" />
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        onClick={quitarCupon}
-                        className="p-1 rounded-md text-emerald-600 hover:bg-emerald-100 hover:text-emerald-800 transition-colors"
-                        title="Quitar cupón"
-                        aria-label="Quitar cupón"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
+                      {descuentoElegido === 'mayor' && (
+                        <p className="mt-1 text-xs font-medium text-amber-700">
+                          Tu descuento al mayor ({mayor.porcentaje}%) es más alto: se aplica ese en lugar del cupón.
+                        </p>
+                      )}
                     </div>
+                  ) : !cuponAbierto ? (
+                    <button
+                      type="button"
+                      onClick={() => setCuponAbierto(true)}
+                      className="flex w-full items-center justify-between gap-2 py-1 text-sm text-[#57534e] transition-colors hover:text-mirra-tinta"
+                      aria-expanded={false}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <TicketPercent className="h-4 w-4" /> ¿Tienes un cupón?
+                      </span>
+                      <span className="font-semibold text-mirra-tinta">Aplicar ›</span>
+                    </button>
                   ) : (
                     <>
-                      <label htmlFor="cupon-carrito" className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-gray-700">
-                        <TicketPercent className="w-4 h-4" /> ¿Tienes un cupón de descuento?
-                      </label>
+                      <div className="mb-1.5 flex items-center justify-between">
+                        <label htmlFor="cupon-carrito" className="flex items-center gap-1.5 text-xs font-semibold text-[#44403c]">
+                          <TicketPercent className="w-4 h-4" /> Código de cupón
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => { setCuponAbierto(false); setCuponCodigo(''); setCuponError(''); }}
+                          className="rounded-md p-1 text-[#a8a29e] transition-colors hover:bg-mirra-crema hover:text-[#57534e]"
+                          aria-label="Cerrar cupón"
+                        >
+                          <X className="h-4 w-4" />
+                        </button>
+                      </div>
                       <div className="flex gap-2">
                         <input
                           id="cupon-carrito"
+                          autoFocus
                           type="text"
                           value={cuponCodigo}
                           onChange={(e) => { setCuponCodigo(e.target.value.toUpperCase()); setCuponError(''); }}
                           onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void aplicarCupon(); } }}
                           placeholder="Ingresa tu código"
-                          className="min-w-0 flex-1 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm uppercase focus:border-copper-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-copper-500/30 transition-all"
+                          className="min-w-0 flex-1 rounded-lg border border-mirra-linea bg-mirra-fondo px-3 py-2 text-base md:text-sm uppercase focus:border-[#cdbfae] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#e9dccb] transition-all"
                         />
                         <button
                           type="button"
                           onClick={() => void aplicarCupon()}
                           disabled={cuponCargando}
-                          className="shrink-0 rounded-lg bg-gray-900 px-4 py-2 text-sm font-semibold text-white hover:bg-gray-800 transition-colors disabled:opacity-60 flex items-center gap-2"
+                          className="shrink-0 rounded-lg bg-mirra-tinta px-4 py-2 text-sm font-semibold text-white hover:bg-black transition-colors disabled:opacity-60 flex items-center gap-2"
                         >
                           {cuponCargando ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
                           Aplicar
@@ -924,49 +1442,125 @@ export default function Hero() {
                   )}
                 </div>
 
-                <div className="flex justify-between items-end mb-4">
-                  <div>
-                    <p className="text-sm text-gray-500">{cuponAplicado ? 'Total con descuento' : 'Total estimado'}</p>
-                    <p className="text-2xl font-bold text-gray-900 leading-none mt-1">
-                      {formatMonto(totalCarrito)}
-                    </p>
-                  </div>
-                  {!isCheckoutOpen && <p className="text-xs text-green-600 font-medium bg-green-50 px-2 py-1 rounded-md">Envío por coordinar</p>}
-                </div>
-
-                {descuentoCupon > 0 && (
-                  <div className="mb-4 space-y-1 rounded-xl bg-emerald-50/70 px-3 py-2 text-sm">
-                    <div className="flex justify-between text-gray-600">
+                {(descuentoCupon > 0 || descuentoMayor > 0) && (
+                  <div className="mb-2.5 space-y-1 sm:mb-4 rounded-xl bg-emerald-50/70 px-3 py-2 text-sm">
+                    <div className="flex justify-between text-[#57534e]">
                       <span>Subtotal</span>
                       <span>{formatMonto(subtotalCarrito)}</span>
                     </div>
-                    <div className="flex justify-between text-emerald-700 font-medium">
-                      <span>Descuento cupón ({cuponAplicado?.descuento_porcentaje}%)</span>
-                      <span>-{formatMonto(descuentoCupon)}</span>
+                    <div className="flex justify-between gap-2 text-emerald-700 font-medium">
+                      <span>
+                        {descuentoMayor > 0
+                          ? `Descuento (${mayor.porcentaje}%)`
+                          : `Descuento cupón (${cuponAplicado?.descuento_porcentaje}%)`}
+                      </span>
+                      <span>-{formatMonto(descuentoMayor > 0 ? descuentoMayor : descuentoCupon)}</span>
                     </div>
                   </div>
                 )}
 
+                {!isCheckoutOpen && faltan7ml > 0 && (
+                  <p role="status" className="mb-2.5 rounded-lg sm:mb-3 border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+                    {avisoSieteMl(faltan7ml)}
+                  </p>
+                )}
+
+                {/* Teléfono (opción B): total a la izquierda y el botón a la derecha, en una fila.
+                    Tablet y PC: el total arriba con la entrega al lado, y abajo vaciar + botón (como antes). */}
+                <div className="flex items-center gap-3 sm:block">
+                  <div className="shrink-0 sm:mb-4 sm:flex sm:items-end sm:justify-between">
+                    <div>
+                      <p className="text-[12px] text-mirra-suave sm:text-sm">{descuentoElegido ? 'Total con descuento' : 'Total estimado'}</p>
+                      <p className="mt-0.5 text-xl font-bold leading-none text-mirra-tinta sm:mt-1 sm:text-2xl">
+                        {formatMonto(totalCarrito)}
+                      </p>
+                      {!isCheckoutOpen && (
+                        <p className="mt-1 text-[11px] font-medium text-green-700 sm:hidden">{deliveryReview?.method || 'Envío por coordinar'}</p>
+                      )}
+                    </div>
+                    {!isCheckoutOpen && (
+                      <p className="hidden rounded-md bg-green-50 px-2 py-1 text-xs font-medium text-green-600 sm:block">
+                        {deliveryReview?.method || 'Envío por coordinar'}
+                      </p>
+                    )}
+                  </div>
+
                 {!isCheckoutOpen ? (
-                  <div className="flex gap-3">
+                  <>
+                  <div className="flex min-w-0 flex-1 gap-3">
                     <button
                       onClick={vaciarCarrito}
-                      className="px-4 py-3 border border-gray-200 rounded-xl text-gray-600 hover:bg-gray-50 hover:text-red-500 hover:border-red-200 transition-colors"
+                      className="hidden px-4 py-3 border border-mirra-linea rounded-xl text-[#57534e] hover:bg-mirra-fondo hover:text-red-500 hover:border-red-200 transition-colors sm:block"
                       title="Vaciar carrito"
                     >
                       <Trash2 className="w-5 h-5" />
                     </button>
                     <button
-                      onClick={() => setIsCheckoutOpen(true)}
-                      className="flex-1 bg-gray-900 text-white font-semibold py-3 px-6 rounded-xl hover:bg-gray-800 transition-transform active:scale-[0.98] shadow-lg flex items-center justify-center gap-2"
+                      onClick={() => {
+                        if (faltan7ml > 0) { toast.error(avisoSieteMl(faltan7ml)); return; }
+                        if (hayAgotadosEnCarrito()) return;
+                        if (deliveryReview) {
+                          setConfirmOrderRequest((request) => request + 1);
+                        } else {
+                          setIsCheckoutOpen(true);
+                        }
+                      }}
+                      disabled={checkoutSubmitting || faltan7ml > 0}
+                      className={`flex-1 bg-mirra-tinta text-white font-semibold py-3 px-4 text-[14px] sm:px-6 sm:text-base rounded-xl hover:bg-black transition-transform active:scale-[0.98] shadow-lg flex items-center justify-center gap-2 whitespace-nowrap disabled:opacity-60 ${checkoutSubmitting ? 'disabled:cursor-wait' : 'disabled:cursor-not-allowed'}`}
                     >
-                      <span>Finalizar Compra</span>
-                      <Send className="w-4 h-4" />
+                      <span>{checkoutSubmitting ? 'Confirmando...' : deliveryReview ? 'Confirmar pedido' : 'Finalizar compra'}</span>
+                      {deliveryReview ? <Check className="w-4 h-4" /> : <Send className="w-4 h-4" />}
                     </button>
                   </div>
+                  </>
                 ) : null}
+                </div>
+                {!isCheckoutOpen && (
+                  <>
+                  {/* Debajo de "Confirmar pedido", antes de tocarlo (enlaces en otra pestaña para no perder el pedido) */}
+                  {deliveryReview && (
+                    <p className="mt-2.5 text-center text-[11px] leading-relaxed text-mirra-suave">
+                      Al enviar tu pedido aceptas los{' '}
+                      <a href="/terminos" target="_blank" rel="noopener noreferrer" className="text-mirra-tinta underline underline-offset-2">Términos y condiciones</a>
+                      {' '}y la{' '}
+                      <a href="/privacidad" target="_blank" rel="noopener noreferrer" className="text-mirra-tinta underline underline-offset-2">Política de privacidad</a>.
+                    </p>
+                  )}
+                  </>
+                )}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Pedido recibido: WhatsApp se abre solo; este botón es por si no se abrió */}
+      {pedidoRecibido && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-gray-900/60 px-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="pedido-recibido-titulo">
+          <div className="w-full max-w-sm rounded-2xl bg-white p-6 text-center shadow-2xl">
+            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-green-100">
+              <Check className="h-7 w-7 text-green-600" />
+            </div>
+            <h2 id="pedido-recibido-titulo" className="mt-4 font-bell-mt text-2xl font-normal text-mirra-tinta">
+              ¡Pedido{pedidoRecibido.pedidoId ? ` #${pedidoRecibido.pedidoId}` : ''} recibido!
+            </h2>
+            <p className="mt-2 text-[15px] leading-relaxed text-[#57534e]">
+              Último paso: envíanos tu pedido por WhatsApp para confirmarlo. Solo toca <strong>Enviar</strong>.
+            </p>
+            <a
+              href={pedidoRecibido.whatsappUrl}
+              className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-[#25D366] px-5 py-3.5 text-base font-bold text-white shadow-lg transition hover:bg-[#1ebe5b] active:scale-[0.98]"
+            >
+              <MessageCircle className="h-5 w-5" />
+              Enviar pedido por WhatsApp
+            </a>
+            <button
+              type="button"
+              onClick={() => setPedidoRecibido(null)}
+              className="mt-3 w-full rounded-xl px-5 py-2.5 text-sm font-medium text-mirra-suave transition hover:bg-mirra-fondo"
+            >
+              Volver a la tienda
+            </button>
           </div>
         </div>
       )}

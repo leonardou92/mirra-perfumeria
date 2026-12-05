@@ -51,6 +51,7 @@ export default function TasasCambio() {
     setSimbolo('');
     setMonto('');
     setDescripcion('');
+    setActivo(false);
   }
 
   async function openEdit(id?: number) {
@@ -82,14 +83,12 @@ export default function TasasCambio() {
 
     setSubmitting(true);
     try {
-      const payload = { simbolo: sym, monto: num, descripcion: descripcion || undefined, activo: activo ? true : undefined };
-      if (editingId) {
-        await updateTasaCambio(editingId, payload);
-        toast.success('Tasa actualizada');
-      } else {
-        await createTasaCambio(payload as any);
-        toast.success('Tasa creada');
-      }
+      const payload = { simbolo: sym, monto: num, descripcion: descripcion || undefined, activo };
+      const result = editingId
+        ? await updateTasaCambio(editingId, payload)
+        : await createTasaCambio(payload);
+      const successMessage = editingId ? 'Tasa actualizada' : 'Tasa creada';
+      showSaveResult(successMessage, result);
       setIsOpen(false);
       await load();
     } catch (err) {
@@ -99,6 +98,16 @@ export default function TasasCambio() {
     } finally {
       setSubmitting(false);
     }
+  }
+
+  function showSaveResult(message: string, result: { pedidos_actualizados_tasa?: number }) {
+    const ordersUpdated = Number(result.pedidos_actualizados_tasa || 0);
+    const synchronizedPendingOrders = result.pedidos_actualizados_tasa != null;
+    toast.success(!synchronizedPendingOrders
+      ? message
+      : ordersUpdated > 0
+        ? `${message}. ${ordersUpdated} pedido(s) pendiente(s) sin pago actualizado(s).`
+        : `${message}. Ningún pedido pendiente sin pago necesitaba cambiar de tasa.`);
   }
 
   async function handleDelete(id: number) {
@@ -124,8 +133,8 @@ export default function TasasCambio() {
     if (!confirmTargetId) return;
     setConfirmLoading(true);
     try {
-      await updateTasaCambio(confirmTargetId, { activo: true });
-      toast.success('Tasa activada');
+      const result = await updateTasaCambio(confirmTargetId, { activo: true });
+      showSaveResult('Tasa activada', result);
       setConfirmOpen(false);
       setConfirmTargetId(null);
       await load();
@@ -163,7 +172,7 @@ export default function TasasCambio() {
                     <div key={t.id} className="p-4 space-y-2">
                       <div className="flex items-center justify-between">
                         <Badge>{t.simbolo}</Badge>
-                        {t.activo ? <Badge variant="success">Activo</Badge> : <Badge variant="secondary">Inactivo</Badge>}
+                        {t.activo ? <Badge variant="outline">Activo</Badge> : <Badge variant="secondary">Inactivo</Badge>}
                       </div>
                       <div className="text-sm">
                         <span className="text-muted-foreground">Monto: </span>
@@ -201,7 +210,7 @@ export default function TasasCambio() {
                         <TableRow key={t.id} className="hover:bg-muted/40 transition-colors duration-150">
                           <TableCell className="text-xs tabular-nums text-muted-foreground">#{t.id}</TableCell>
                           <TableCell><div className="flex items-center gap-2"><Badge>{t.simbolo}</Badge></div></TableCell>
-                          <TableCell>{t.activo ? <Badge variant="success">Activo</Badge> : <Badge variant="secondary">Inactivo</Badge>}</TableCell>
+                          <TableCell>{t.activo ? <Badge variant="outline">Activo</Badge> : <Badge variant="secondary">Inactivo</Badge>}</TableCell>
                           <TableCell>{typeof t.monto === 'number' ? t.monto : (t.monto ?? '-')}</TableCell>
                           <TableCell className="text-sm text-muted-foreground">{t.descripcion ?? '-'}</TableCell>
                           <TableCell className="text-sm text-muted-foreground">{t.creado_en ? new Date(t.creado_en).toLocaleString() : '-'}</TableCell>

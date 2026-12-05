@@ -1,6 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { ShoppingCart, Menu, X, Truck } from 'lucide-react';
-import { Link, useLocation } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { bajarAlCatalogo } from '@/lib/catalog';
+import FavoritosCabecera from '@/components/FavoritosCabecera';
+import { scrollBloqueado, useBloquearScroll } from '@/hooks/useBloquearScroll';
 import { getCatalogoPaginated, getMensajesCintilloActivos, type CintilloMensaje } from '@/integrations/api';
 
 interface HeaderProps {
@@ -11,9 +14,23 @@ interface HeaderProps {
 
 export function Header({ cartItemsCount, cartPulseKey, onCartClick }: HeaderProps) {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
+  // Menú "Productos" abierto con un toque (pantallas táctiles); con mouse se abre al pasar por encima
+  const [productosAbierto, setProductosAbierto] = useState(false);
+  const productosRef = useRef<HTMLDivElement>(null);
   const [scrolled, setScrolled] = useState(false);
   const [announcementMessages, setAnnouncementMessages] = useState<CintilloMensaje[]>([]);
   const location = useLocation();
+  const navigate = useNavigate();
+
+  // "Comprar Ahora": baja a la lista de perfumes; desde otra página va al inicio y luego baja
+  const irAComprar = (e: React.MouseEvent) => {
+    e.preventDefault();
+    setIsMenuOpen(false);
+    // Espera a que se cierre el menú del teléfono (bloquea el desplazamiento mientras está abierto)
+    window.setTimeout(() => {
+      if (!bajarAlCatalogo()) navigate('/', { state: { irAlCatalogo: true } });
+    }, 60);
+  };
 
   useEffect(() => {
     let mounted = true;
@@ -25,20 +42,30 @@ export function Header({ cartItemsCount, cartPulseKey, onCartClick }: HeaderProp
     return () => { mounted = false; };
   }, []);
 
-  // Cerrar menú al cambiar de ruta
+  // Cerrar menús al cambiar de ruta
   useEffect(() => {
     setIsMenuOpen(false);
+    setProductosAbierto(false);
   }, [location]);
 
-  // Bloquear scroll del body cuando el menú está abierto
+  // Cerrar "Productos" al tocar fuera
   useEffect(() => {
-    document.body.style.overflow = isMenuOpen ? 'hidden' : '';
-    return () => { document.body.style.overflow = ''; };
-  }, [isMenuOpen]);
+    if (!productosAbierto) return;
+    const fuera = (e: PointerEvent) => {
+      if (!productosRef.current?.contains(e.target as Node)) setProductosAbierto(false);
+    };
+    document.addEventListener('pointerdown', fuera);
+    return () => document.removeEventListener('pointerdown', fuera);
+  }, [productosAbierto]);
+
+  // Bloquear scroll del body cuando el menú está abierto
+  useBloquearScroll(isMenuOpen);
 
   // Efecto para el scroll
   useEffect(() => {
     const handleScroll = () => {
+      // Con una ventana abierta la página está congelada y scrollY vale 0: no cambiar el encabezado
+      if (scrollBloqueado()) return;
       const isScrolled = window.scrollY > 10;
       if (isScrolled !== scrolled) {
         setScrolled(isScrolled);
@@ -64,8 +91,10 @@ export function Header({ cartItemsCount, cartPulseKey, onCartClick }: HeaderProp
   useEffect(() => {
     let mounted = true;
     const load = async () => {
-      if ((Header as any)._catsCache) {
-        setCatGroups((Header as any)._catsCache);
+      // Si ya se cargaron antes (al cambiar de página), se usan de la memoria
+      const cached = (Header as any)._catsCache;
+      if (Array.isArray(cached) && cached.length > 0) {
+        setCategoriesList(cached);
         return;
       }
       setCatsLoading(true);
@@ -75,10 +104,14 @@ export function Header({ cartItemsCount, cartPulseKey, onCartClick }: HeaderProp
         const items = Array.isArray(res) ? res : (res?.items ?? res?.data ?? []);
         const catsMap: Record<string, any> = {};
         (Array.isArray(items) ? items : []).forEach((it: any) => {
-          const cat = it.categoria ?? it.categoria_obj ?? (it.categoria_nombre ? { nombre: it.categoria_nombre, slug: (it.categoria_nombre || '').toLowerCase().replace(/\s+/g, '-') } : null);
-          if (!cat) return;
-          const key = (cat.id ?? cat.nombre ?? cat.slug ?? JSON.stringify(cat)).toString();
-          if (!catsMap[key]) catsMap[key] = { ...cat, __key: key };
+          // Un perfume puede tener varias categorías (Hombre y Mujer = unisex)
+          const single = it.categoria ?? it.categoria_obj ?? (it.categoria_nombre ? { nombre: it.categoria_nombre, slug: (it.categoria_nombre || '').toLowerCase().replace(/\s+/g, '-') } : null);
+          const list = Array.isArray(it.categorias) && it.categorias.length > 0 ? it.categorias : (single ? [single] : []);
+          list.forEach((cat: any) => {
+            if (!cat) return;
+            const key = (cat.id ?? cat.nombre ?? cat.slug ?? JSON.stringify(cat)).toString();
+            if (!catsMap[key]) catsMap[key] = { ...cat, __key: key };
+          });
         });
 
         const cats = Object.values(catsMap) as any[];
@@ -86,8 +119,8 @@ export function Header({ cartItemsCount, cartPulseKey, onCartClick }: HeaderProp
         cats.sort((a: any, b: any) => ((a.nombre || a.name || '') > (b.nombre || b.name || '') ? 1 : -1));
 
         if (!mounted) return;
-        // cache the flat list
-        (Header as any)._catsCache = cats;
+        // cache the flat list (solo si llegó algo, para reintentar si falló)
+        if (cats.length > 0) (Header as any)._catsCache = cats;
         setCategoriesList(cats);
         // also keep catGroups for backward compatibility (empty)
         setCatGroups({});
@@ -103,11 +136,11 @@ export function Header({ cartItemsCount, cartPulseKey, onCartClick }: HeaderProp
 
   return (
     <header
-      className={`fixed w-full top-0 left-0 z-50 bg-gradient-to-r from-[#707070]/90 via-[#878787]/90 to-[#a0a0a0]/90 backdrop-blur-sm shadow-lg transition-all duration-300 ${scrolled ? 'py-1' : 'py-0'
+      className={`fixed w-full top-0 left-0 z-50 bg-mirra-fondo/95 backdrop-blur-md border-b border-mirra-linea transition-all duration-300 ${scrolled ? 'py-1 shadow-[0_6px_20px_rgba(40,30,20,0.06)]' : 'py-0'
         }`}
     >
       {announcementMessages.length > 0 && <div
-        className="h-8 overflow-hidden border-b border-primary-700 bg-primary-600 text-white"
+        className="h-8 overflow-hidden bg-mirra-tinta text-[#efe6d8]"
         role="region"
         aria-label="Novedades de Mirra Perfumería"
       >
@@ -139,61 +172,73 @@ export function Header({ cartItemsCount, cartPulseKey, onCartClick }: HeaderProp
         <div className="flex justify-between items-center h-16 md:h-20">
           {/* Logo y nombre */}
           <div className="flex items-center space-x-3">
-            <Link to="/" className="flex items-center space-x-3" aria-label="Mirra Perfumería · Inicio">
-              <div className="bg-white/80 rounded-full shadow-lg ring-2 ring-[#ca9e67] ring-offset-2 backdrop-blur-sm overflow-hidden">
+            <Link to="/" className="flex items-center space-x-3 [@media(max-width:359px)]:space-x-2" aria-label="Mirra Perfumería · Inicio">
+              <div className="tablet:shrink-0 bg-white rounded-full border border-[#e3d3bb] overflow-hidden">
+                {/* isotipo.png: el emblema recortado y centrado de logoColor.png (que trae mucho margen blanco) */}
                 <img
-                  src="/logoColor.png"
+                  src="/isotipo.png"
                   alt="Logo de Mirra Perfumería, marca de fragancias selectas"
                   width={56}
                   height={56}
                   loading="eager"
                   decoding="async"
-                  className="w-14 h-14 md:w-14 md:h-14 rounded-full object-cover"
+                  className="w-10 h-10 sm:w-12 sm:h-12 md:w-14 md:h-14 rounded-full object-cover"
                 />
               </div>
               <div>
-                <h1 className="text-lg sm:text-xl md:text-2xl font-bell-mt font-bold text-white tracking-tight">Mirra Perfumería</h1>
-                <p className="hidden sm:block text-xs md:text-sm text-white/90 font-montserrat font-medium">Fragancias selectas</p>
+                <h1 className="whitespace-nowrap text-lg sm:text-xl md:text-2xl font-bell-mt font-normal text-mirra-tinta [@media(max-width:359px)]:text-base">Mirra Perfumería</h1>
+                <p className="hidden sm:block text-xs md:text-sm text-mirra-suave font-montserrat">Fragancias selectas</p>
               </div>
             </Link>
           </div>
 
           {/* Menú de navegación */}
-          <nav className="hidden md:flex items-center space-x-1">
+          <nav className="hidden md:flex tabletv:hidden items-center space-x-1">
             <Link
               to="/"
-              className="px-4 py-2 text-white/90 hover:text-white font-medium rounded-lg transition-colors"
+              className="px-4 py-2 text-mirra-tinta/80 hover:text-mirra-tinta font-medium rounded-lg transition-colors"
             >
               Inicio
             </Link>
             <Link
               to="/about"
-              className="px-4 py-2 text-white/90 hover:text-white font-medium rounded-lg transition-colors"
+              className="px-4 py-2 text-mirra-tinta/80 hover:text-mirra-tinta font-medium rounded-lg transition-colors"
             >
               Nosotros
             </Link>
+            <Link
+              to="/comunidad"
+              className="px-4 py-2 text-mirra-tinta/80 hover:text-mirra-tinta font-medium rounded-lg transition-colors"
+            >
+              Comunidad
+            </Link>
 
-            <div className="relative group">
-              <button className="px-4 py-2 text-white/90 hover:text-white font-medium rounded-lg transition-colors flex items-center">
+            <div ref={productosRef} className="relative group">
+              <button
+                type="button"
+                aria-expanded={productosAbierto}
+                // Solo en pantallas táctiles; con mouse sigue abriéndose al pasar por encima
+                onClick={() => { if (!window.matchMedia('(hover: hover)').matches) setProductosAbierto((v) => !v); }}
+                className="px-4 py-2 text-mirra-tinta/80 hover:text-mirra-tinta font-medium rounded-lg transition-colors flex items-center">
                 Productos
                 <svg className="w-4 h-4 ml-1" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
                 </svg>
               </button>
-              <div className="absolute left-0 mt-2 w-56 bg-white rounded-md shadow-lg py-2 z-50 opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all duration-200">
+              <div className={`absolute left-0 mt-2 w-56 bg-white rounded-xl border border-mirra-linea shadow-[0_12px_30px_rgba(40,30,20,0.1)] py-2 z-50 transition-all duration-200 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-hover:visible ${productosAbierto ? 'opacity-100 visible' : 'opacity-0 invisible'}`}>
                 {catsLoading ? (
                   <div className="px-4 py-2 text-gray-600">Cargando...</div>
                 ) : (
                   <div className="px-2 py-1 max-h-64 overflow-auto">
                     {/* Opción Todos */}
-                    <Link to="/" className="block px-4 py-1 text-gray-700 hover:bg-gray-100 rounded">
+                    <Link to="/" className="block px-4 py-1.5 text-mirra-tinta/80 hover:bg-mirra-crema hover:text-mirra-tinta rounded-lg">
                       Todos
                     </Link>
                     {categoriesList.map((c: any) => {
                       const name = c.nombre ?? c.name ?? '';
                       const slug = (c.slug ?? (name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-')).replace(/(^-|-$)/g, '');
                       return (
-                        <Link key={c.__key ?? c.id ?? slug} to={`/categoria/${slug}`} className="block px-4 py-1 text-gray-700 hover:bg-gray-100 rounded">
+                        <Link key={c.__key ?? c.id ?? slug} to={`/categoria/${slug}`} className="block px-4 py-1.5 text-mirra-tinta/80 hover:bg-mirra-crema hover:text-mirra-tinta rounded-lg">
                           {name}
                         </Link>
                       );
@@ -206,30 +251,34 @@ export function Header({ cartItemsCount, cartPulseKey, onCartClick }: HeaderProp
           </nav>
 
           {/* Botones de acción */}
-          <div className="flex items-center space-x-2 md:space-x-4">
+          <div className="flex items-center space-x-2 md:space-x-4 [@media(max-width:359px)]:space-x-0.5">
             <Link
               to="/rastreo"
-              className="hidden sm:inline-flex items-center gap-1.5 justify-center border border-white/60 hover:bg-white/20 text-white px-3 py-2 rounded-lg font-medium transition-all duration-300 whitespace-nowrap text-sm"
+              className="hidden sm:inline-flex items-center gap-1.5 justify-center border border-mirra-linea bg-white hover:border-[#d6cfc5] text-mirra-tinta px-3 py-2 rounded-[10px] font-medium transition-colors whitespace-nowrap text-sm"
             >
               <Truck className="w-4 h-4" />
               Rastrear
             </Link>
             <Link
               to="/"
-              className="hidden sm:inline-flex items-center justify-center bg-white/90 hover:bg-white text-[#CA9E67] px-4 py-2 rounded-lg font-medium transition-all duration-300 shadow-md hover:shadow-lg hover:scale-105 whitespace-nowrap text-sm md:text-base"
+              onClick={irAComprar}
+              className="hidden sm:inline-flex items-center justify-center bg-mirra-tinta hover:bg-black text-white px-4 py-2 rounded-[10px] font-semibold transition-colors whitespace-nowrap text-sm md:text-base"
             >
               Comprar Ahora
             </Link>
 
+            {/* Mis favoritos: corazón con número, al lado del carrito */}
+            <FavoritosCabecera onAbrir={() => setIsMenuOpen(false)} />
+
             <button
               key={cartPulseKey}
               onClick={onCartClick}
-              className="relative p-2 text-white/90 hover:text-white rounded-full hover:bg-white/20 transition-all duration-300 cart-button-pop"
+              className="relative p-2 text-mirra-tinta rounded-full hover:bg-mirra-crema transition-colors cart-button-pop"
               aria-label="Carrito de compras"
             >
               <ShoppingCart className="w-5 h-5 md:w-6 md:h-6" />
               {cartItemsCount > 0 && (
-                <span className="absolute -top-1 -right-1 bg-[#CA9E67] text-white text-[10px] md:text-xs font-bold rounded-full w-4 h-4 md:w-5 md:h-5 flex items-center justify-center cart-badge-pop">
+                <span className="absolute -top-1 -right-1 bg-mirra-oro text-white text-[10px] md:text-xs font-bold rounded-full w-4 h-4 md:w-5 md:h-5 flex items-center justify-center cart-badge-pop">
                   {cartItemsCount > 9 ? '9+' : cartItemsCount}
                 </span>
               )}
@@ -238,7 +287,7 @@ export function Header({ cartItemsCount, cartPulseKey, onCartClick }: HeaderProp
             {/* Botón de menú móvil */}
             <button
               onClick={toggleMenu}
-              className="md:hidden p-2 text-white/90 hover:text-white rounded-full hover:bg-white/20 transition-colors"
+              className="md:hidden tabletv:block p-2 text-mirra-tinta rounded-full hover:bg-mirra-crema transition-colors"
               aria-label="Menú"
             >
               {isMenuOpen ? <X className="w-6 h-6" /> : <Menu className="w-6 h-6" />}
@@ -249,46 +298,45 @@ export function Header({ cartItemsCount, cartPulseKey, onCartClick }: HeaderProp
 
       {/* Menú móvil */}
       <div
-        className={`md:hidden bg-white shadow-lg transition-all duration-300 ease-in-out overflow-y-auto ${isMenuOpen ? 'max-h-[calc(100svh-5rem)] border-t border-gray-200' : 'max-h-0 overflow-hidden'
+        className={`md:hidden tabletv:block bg-white transition-all duration-300 ease-in-out overflow-y-auto overscroll-contain ${isMenuOpen ? 'max-h-[calc(100svh-5rem)] border-t border-mirra-linea' : 'max-h-0 overflow-hidden'
           }`}
       >
         <div className="px-4 py-3 space-y-1">
           <Link
             to="/"
-            className="block px-3 py-2.5 text-gray-800 hover:bg-gray-100 rounded-lg font-medium transition-colors"
+            className="block px-3 py-2.5 text-mirra-tinta hover:bg-mirra-crema rounded-lg font-medium transition-colors"
           >
             Inicio
           </Link>
           <Link
             to="/about"
-            className="block px-3 py-2.5 text-gray-800 hover:bg-gray-100 rounded-lg font-medium transition-colors"
+            className="block px-3 py-2.5 text-mirra-tinta hover:bg-mirra-crema rounded-lg font-medium transition-colors"
           >
             Sobre Nosotros
           </Link>
           <Link
-            to="/pedidos"
-            className="block px-3 py-2.5 text-gray-800 hover:bg-gray-100 rounded-lg font-medium transition-colors"
+            to="/comunidad"
+            className="block px-3 py-2.5 text-mirra-tinta hover:bg-mirra-crema rounded-lg font-medium transition-colors"
           >
-            Pedidos
+            Comunidad y reseñas
           </Link>
-
           {/* Sección Productos */}
           <div>
-            <p className="px-3 pt-3 pb-1 text-xs font-semibold uppercase tracking-wider text-gray-400">
+            <p className="px-3 pt-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.22em] text-mirra-oro">
               Productos
             </p>
             {catsLoading ? (
               <div className="px-3 py-2 text-sm text-gray-500">Cargando...</div>
             ) : (
               <>
-                <Link to="/" className="block px-3 py-2 text-gray-700 hover:bg-gray-100 rounded-lg text-sm transition-colors">
+                <Link to="/" className="block px-3 py-2 text-mirra-tinta/80 hover:bg-mirra-crema rounded-lg text-sm transition-colors">
                   Todos
                 </Link>
                 {categoriesList.map((c: any) => {
                   const name = c.nombre ?? c.name ?? '';
                   const slug = (c.slug ?? (name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-')).replace(/(^-|-$)/g, '');
                   return (
-                    <Link key={c.__key ?? c.id ?? slug} to={`/categoria/${slug}`} className="block px-3 py-2 text-gray-700 hover:bg-gray-100 rounded-lg text-sm transition-colors">
+                    <Link key={c.__key ?? c.id ?? slug} to={`/categoria/${slug}`} className="block px-3 py-2 text-mirra-tinta/80 hover:bg-mirra-crema rounded-lg text-sm transition-colors">
                       {name}
                     </Link>
                   );
@@ -297,18 +345,19 @@ export function Header({ cartItemsCount, cartPulseKey, onCartClick }: HeaderProp
             )}
           </div>
 
-          <div className="h-px bg-gray-100 my-1" />
+          <div className="h-px bg-mirra-linea my-1" />
 
           <Link
             to="/rastreo"
-            className="flex items-center gap-2 px-3 py-2.5 text-gray-800 hover:bg-gray-100 rounded-lg font-medium transition-colors"
+            className="flex items-center gap-2 px-3 py-2.5 text-mirra-tinta hover:bg-mirra-crema rounded-lg font-medium transition-colors"
           >
             <Truck className="w-4 h-4" />
             Rastrear Pedido
           </Link>
           <Link
             to="/"
-            className="block px-3 py-2.5 text-center bg-[#CA9E67] text-white rounded-lg font-medium hover:bg-[#b58a53] transition-colors"
+            onClick={irAComprar}
+            className="block px-3 py-2.5 text-center bg-mirra-tinta text-white rounded-[10px] font-semibold hover:bg-black transition-colors"
           >
             Comprar Ahora
           </Link>

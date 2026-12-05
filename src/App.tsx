@@ -3,37 +3,51 @@ import { Toaster as Sonner } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
-import Login from "./pages/Login";
 import Hero from "./pages/Hero";
-import Dashboard from "./pages/Dashboard";
-import Productos from "./pages/Productos";
-import Proveedores from "./pages/Proveedores";
-import Formulas from "./pages/Formulas";
-import Produccion from "./pages/Produccion";
-import Pedidos from "./pages/Pedidos";
-import Tamanos from "./pages/Tamanos";
-import TasasCambio from "./pages/TasasCambio";
-import Usuarios from "./pages/Usuarios";
-import Contactos from "./pages/Contactos";
-import Bancos from "./pages/Bancos";
-import Marcas from "./pages/Marcas";
-import Pagos from "./pages/Pagos";
 import AboutUs from "./pages/AboutUs";
-import Almacenes from "./pages/Almacenes";
-import Categorias from "./pages/Categorias";
-import WhatsappAdmin from "./pages/WhatsappAdmin";
-import CintilloMensajes from "./pages/CintilloMensajes";
-import MarketingSection from "./pages/MarketingSection";
-import Cupones from "./pages/Cupones";
-import InfluencerDashboard from "./pages/InfluencerDashboard";
-import InfluencerAdminPreview from "./pages/InfluencerAdminPreview";
-import MarketingInfluencersPreview from "./pages/MarketingInfluencersPreview";
-import Reportes from "./pages/Reportes";
+import Comunidad from "./pages/Comunidad";
+import SetTodaOcasion from "./pages/SetTodaOcasion";
+import { Terminos, Privacidad } from "./pages/Legal";
+import AbrirPerfume from "./pages/AbrirPerfume";
 import Rastreo from "./pages/Rastreo";
 import NotFound from "./pages/NotFound";
 import ProtectedRoute from "./components/ProtectedRoute";
 import ModuleProtectedRoute from "./components/ModuleProtectedRoute";
 import PublicSite from "./components/PublicSite";
+import ScrollToTop from "./components/ScrollToTop";
+import { TituloPagina } from "./lib/paginasSeo";
+import { Suspense } from "react";
+import { cargarAparte, CargandoPantalla } from "./lib/cargarAparte";
+
+// Login y panel se bajan aparte, solo cuando alguien entra (la tienda no los descarga)
+const Login = cargarAparte(() => import("./pages/Login"));
+const Dashboard = cargarAparte(() => import("./pages/Dashboard"));
+const Productos = cargarAparte(() => import("./pages/Productos"));
+const Proveedores = cargarAparte(() => import("./pages/Proveedores"));
+const Formulas = cargarAparte(() => import("./pages/Formulas"));
+const Produccion = cargarAparte(() => import("./pages/Produccion"));
+const Pedidos = cargarAparte(() => import("./pages/Pedidos"));
+const Tamanos = cargarAparte(() => import("./pages/Tamanos"));
+const TasasCambio = cargarAparte(() => import("./pages/TasasCambio"));
+const Usuarios = cargarAparte(() => import("./pages/Usuarios"));
+const Contactos = cargarAparte(() => import("./pages/Contactos"));
+const Bancos = cargarAparte(() => import("./pages/Bancos"));
+const Marcas = cargarAparte(() => import("./pages/Marcas"));
+const Pagos = cargarAparte(() => import("./pages/Pagos"));
+const Almacenes = cargarAparte(() => import("./pages/Almacenes"));
+const Categorias = cargarAparte(() => import("./pages/Categorias"));
+const CintilloMensajes = cargarAparte(() => import("./pages/CintilloMensajes"));
+const DescuentoMayor = cargarAparte(() => import("./pages/DescuentoMayor"));
+const AvisosLlegada = cargarAparte(() => import("./pages/AvisosLlegada"));
+const Sucursales = cargarAparte(() => import("./pages/Sucursales"));
+const MarketingSection = cargarAparte(() => import("./pages/MarketingSection"));
+const Cupones = cargarAparte(() => import("./pages/Cupones"));
+const InfluencerDashboard = cargarAparte(() => import("./pages/InfluencerDashboard"));
+const InfluencerAdminPreview = cargarAparte(() => import("./pages/InfluencerAdminPreview"));
+const OrderCopyAdminPreview = cargarAparte(() => import("./pages/OrderCopyAdminPreview"));
+const DailySalesClosePreview = cargarAparte(() => import("./pages/DailySalesClosePreview"));
+const MarketingInfluencersPreview = cargarAparte(() => import("./pages/MarketingInfluencersPreview"));
+const Reportes = cargarAparte(() => import("./pages/Reportes"));
 
 const queryClient = new QueryClient();
 
@@ -43,19 +57,31 @@ const App = () => (
       <Toaster />
       <Sonner />
       <BrowserRouter>
+        <ScrollToTop />
+        <TituloPagina />
+        <Suspense fallback={<CargandoPantalla />}>
         <Routes>
           {/* Web pública. El panel y el login no cargan Google Ads. */}
           <Route element={<PublicSite />}>
             <Route path="/" element={<Hero />} />
             <Route path="/categoria/:categorySlug" element={<Hero />} />
+            {/* Página de cada perfume para Google: la tienda con ese perfume abierto (servidor-tienda.mjs la entrega ya escrita) */}
+            <Route path="/perfume/:perfumeSlug" element={<Hero />} />
             <Route path="/about" element={<AboutUs />} />
+            <Route path="/comunidad" element={<Comunidad />} />
+            <Route path="/set-toda-ocasion" element={<SetTodaOcasion />} />
             <Route path="/rastreo" element={<Rastreo />} />
+            <Route path="/terminos" element={<Terminos />} />
+            <Route path="/privacidad" element={<Privacidad />} />
           </Route>
           <Route path="/login" element={<Login />} />
+          <Route path="/p/:slug" element={<AbrirPerfume />} />
 
           {import.meta.env.DEV && <Route path="/influencer-preview" element={<InfluencerDashboard preview />} />}
           {import.meta.env.DEV && <Route path="/influencer-admin-preview" element={<InfluencerAdminPreview />} />}
           {import.meta.env.DEV && <Route path="/marketing-influencers-preview" element={<MarketingInfluencersPreview />} />}
+          {import.meta.env.DEV && <Route path="/order-copy-preview" element={<OrderCopyAdminPreview />} />}
+          {import.meta.env.DEV && <Route path="/daily-close-preview" element={<DailySalesClosePreview />} />}
 
           {/* Rutas protegidas */}
           <Route element={<ProtectedRoute />}>
@@ -79,11 +105,11 @@ const App = () => (
               <Route path="/formulas" element={<Formulas />} />
             </Route>
 
-            <Route element={<ModuleProtectedRoute moduleKey="almacenes" />}>
+            <Route element={<ModuleProtectedRoute moduleKey="produccion" />}>
               <Route path="/produccion" element={<Produccion />} />
             </Route>
 
-            <Route element={<ModuleProtectedRoute moduleKey="tamanos" />}>
+            <Route element={<ModuleProtectedRoute moduleKey="formulas" />}>
               <Route path="/tamanos" element={<Tamanos />} />
             </Route>
 
@@ -91,7 +117,7 @@ const App = () => (
               <Route path="/pedidos" element={<Pedidos />} />
             </Route>
 
-            <Route element={<ModuleProtectedRoute moduleKey="dashboard" />}>
+            <Route element={<ModuleProtectedRoute moduleKey="reportes" />}>
               <Route path="/reportes" element={<Reportes />} />
               <Route path="/reportes/:tipo" element={<Reportes />} />
             </Route>
@@ -104,11 +130,24 @@ const App = () => (
               <Route path="/usuarios" element={<Usuarios />} />
             </Route>
 
-            <Route element={<ModuleProtectedRoute moduleKey="usuarios" />}>
-              <Route path="/admin/whatsapp" element={<WhatsappAdmin />} />
+            {/* /admin/whatsapp quitado: WhatsApp (WAHA) desactivado */}
+            <Route element={<ModuleProtectedRoute moduleKey="cintillo" />}>
               <Route path="/admin/cintillo" element={<CintilloMensajes />} />
+            </Route>
+            <Route element={<ModuleProtectedRoute moduleKey="sucursales" />}>
+              <Route path="/admin/sucursales" element={<Sucursales />} />
+            </Route>
+            <Route element={<ModuleProtectedRoute moduleKey="destacados" />}>
               <Route path="/admin/marketing/destacados" element={<MarketingSection title="Destacados" />} />
+            </Route>
+            <Route element={<ModuleProtectedRoute moduleKey="cupones" />}>
               <Route path="/admin/marketing/cupones" element={<Cupones />} />
+            </Route>
+            <Route element={<ModuleProtectedRoute moduleKey="descuento_mayor" />}>
+              <Route path="/admin/marketing/descuento-mayor" element={<DescuentoMayor />} />
+            </Route>
+            <Route element={<ModuleProtectedRoute moduleKey="avisos" />}>
+              <Route path="/admin/marketing/avisos" element={<AvisosLlegada />} />
             </Route>
 
             <Route element={<ModuleProtectedRoute moduleKey="marcas" />}>
@@ -133,6 +172,7 @@ const App = () => (
           {/* Ruta 404 leo se perdio*/}
           <Route path="*" element={<NotFound />} />
         </Routes>
+        </Suspense>
       </BrowserRouter>
     </TooltipProvider>
   </QueryClientProvider>

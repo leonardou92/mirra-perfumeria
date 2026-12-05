@@ -3,6 +3,34 @@ export async function getDashboardStats() {
   return apiFetch("/dashboard/stats");
 }
 
+// Esencias por acabarse (con rotación) y perfumes agotados
+export interface EsenciaBaja {
+  id: number;
+  nombre: string;
+  disponible_g: number;        // esencia que queda, en gramos
+  g_por_frasco_grande: number; // gramos de esencia por frasco del tamaño más grande
+  tamano_grande: string | null; // ej. "60 ml"
+  frascos_grandes: number;
+  vendidos_periodo: number;
+  dias_estimados: number | null;
+  rotacion: 'alta' | 'baja';
+  perfumes: { id: number; nombre: string }[];
+  perfume_ids: number[];
+}
+export interface AlertaEsencias {
+  criterio: { umbral_frascos: number; dias_rotacion: number; ventas_alta_rotacion: number };
+  esencias: EsenciaBaja[];
+  perfumes_agotados: number[];
+}
+// Ficha del perfume (panel)
+export async function guardarFichaProducto(id: number, ficha: any) {
+  return apiFetch(`/productos/${id}/ficha`, { method: 'PUT', body: JSON.stringify(ficha) });
+}
+
+export async function getAlertaEsencias(): Promise<AlertaEsencias> {
+  return apiFetch("/alertas/esencias");
+}
+
 // --- Servicios para entidades ---
 
 // Productos
@@ -25,6 +53,16 @@ export async function getProductosPaginated(page = 1, per_page = 12) {
       throw err;
     }
   }
+}
+
+// Panel: lista para "Agregar producto" en un pedido (con sesión). Incluye los perfumes ocultos
+// de la tienda (oculto: true) y no trae agotados ni tamaños sin esencia.
+export async function getProductosParaPedido(opts: { q?: string; limit?: number } = {}) {
+  const ps = new URLSearchParams({ includeOutOfStock: 'true' });
+  if (opts.q) ps.set('q', String(opts.q));
+  if (opts.limit !== undefined) ps.set('limit', String(opts.limit));
+  const res = await apiFetch(`/productos/para-pedido?${ps.toString()}`);
+  return Array.isArray(res) ? res : (res?.items || res?.data || []);
 }
 
 // Endpoint público del catálogo que NO requiere token
@@ -115,8 +153,11 @@ export async function getPedidos() {
   return apiFetch(`/pedidos-venta`);
 }
 
-export async function getPedidosResumenReportes(fechaInicio?: string, fechaFin?: string) {
+export type ReporteResumen = 'ventas-periodo' | 'productos-favoritos' | 'pedidos-estado' | 'compras' | 'ticket-promedio';
+
+export async function getPedidosResumenReportes(reporte: ReporteResumen, fechaInicio?: string, fechaFin?: string) {
   const params = new URLSearchParams();
+  params.set('reporte', reporte);
   if (fechaInicio) params.set('fecha_inicio', fechaInicio);
   if (fechaFin) params.set('fecha_fin', fechaFin);
   const qs = params.toString() ? `?${params.toString()}` : '';
@@ -129,6 +170,11 @@ export async function getVentasPorPresentacion(fechaInicio?: string, fechaFin?: 
   if (fechaFin) params.set('fecha_fin', fechaFin);
   const qs = params.toString() ? `?${params.toString()}` : '';
   return apiFetch(`/pedidos-venta/reportes-presentaciones${qs}`);
+}
+
+export async function getCierreDiario(fecha: string) {
+  const params = new URLSearchParams({ fecha });
+  return apiFetch(`/pedidos-venta/cierre-diario?${params.toString()}`);
 }
 
 export async function getPedidosPaginated(page = 1, limit = 12, estado?: string, conCupon?: boolean) {
@@ -658,8 +704,47 @@ export async function getVentasPorMetodoMoneda(fechaInicio?: string, fechaFin?: 
   return apiFetch(`/pagos/resumen-metodo-moneda${qs}`);
 }
 
-export async function getClientesTopResumen(limit = 10, pedidosLimit = 5, fechaInicio?: string, fechaFin?: string) {
-  const params = new URLSearchParams({ limit: String(limit), pedidos_limit: String(pedidosLimit) });
+// Recompras: nuevos vs. recompras, por mes, y clientes agrupados por veces que compraron
+export async function getClientesRecompra(fechaInicio?: string, fechaFin?: string) {
+  const params = new URLSearchParams();
+  if (fechaInicio) params.set('fecha_inicio', fechaInicio);
+  if (fechaFin) params.set('fecha_fin', fechaFin);
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  return apiFetch(`/pedidos-venta/clientes-recompra${qs}`);
+}
+
+// Rentabilidad del periodo: ventas, costos y ganancia, total y por tamaño (fechas AAAA-MM-DD)
+export async function getRentabilidad(fechaInicio?: string, fechaFin?: string) {
+  const params = new URLSearchParams();
+  if (fechaInicio) params.set('fecha_inicio', fechaInicio);
+  if (fechaFin) params.set('fecha_fin', fechaFin);
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  return apiFetch(`/pedidos-venta/rentabilidad${qs}`);
+}
+
+// Reporte "Cómo vamos": periodo A contra periodo B y evolución mes a mes (fechas AAAA-MM-DD)
+export async function getReporteComparativo(opts: { aInicio: string; aFin: string; bInicio: string; bFin: string; evInicio?: string; evFin?: string }) {
+  const params = new URLSearchParams({ a_inicio: opts.aInicio, a_fin: opts.aFin, b_inicio: opts.bInicio, b_fin: opts.bFin });
+  if (opts.evInicio && opts.evFin) { params.set('ev_inicio', opts.evInicio); params.set('ev_fin', opts.evFin); }
+  return apiFetch(`/pedidos-venta/reporte-comparativo?${params.toString()}`);
+}
+
+export async function getClientesGrupo(opts: { grupo: string; page?: number; pageSize?: number; orden?: 'monto' | 'compras' | 'reciente'; q?: string; fechaInicio?: string; fechaFin?: string; inactividad?: 'todos' | 'hasta60' | '60-90' | '90+' }) {
+  const params = new URLSearchParams({
+    grupo: opts.grupo,
+    page: String(opts.page || 1),
+    page_size: String(opts.pageSize || 20),
+    orden: opts.orden || 'monto',
+  });
+  if (opts.q) params.set('q', opts.q);
+  if (opts.fechaInicio) params.set('fecha_inicio', opts.fechaInicio);
+  if (opts.fechaFin) params.set('fecha_fin', opts.fechaFin);
+  if (opts.inactividad && opts.inactividad !== 'todos') params.set('inactividad', opts.inactividad);
+  return apiFetch(`/pedidos-venta/clientes-grupo?${params.toString()}`);
+}
+
+export async function getClientesTopResumen(limit = 10, pedidosLimit = 5, fechaInicio?: string, fechaFin?: string, orden: 'monto' | 'pedidos' = 'monto') {
+  const params = new URLSearchParams({ limit: String(limit), pedidos_limit: String(pedidosLimit), orden });
   if (fechaInicio) params.set('fecha_inicio', fechaInicio);
   if (fechaFin) params.set('fecha_fin', fechaFin);
   return apiFetch(`/pedidos-venta/clientes-top-resumen?${params.toString()}`);
@@ -714,12 +799,15 @@ export async function setColaboradorActivo(id: number, activo: boolean) {
   return apiFetch(`/cupones/colaboradores/${id}/estado`, { method: 'PATCH', body: JSON.stringify({ activo }) });
 }
 
-export async function getInfluencerCommissionPayments(colaboradorId: number, fechaCorte?: string) {
-  const query = fechaCorte ? `?fecha_corte=${encodeURIComponent(fechaCorte)}` : '';
+// Sin fechas, el backend sugiere el período: desde el día siguiente al último pago hasta hoy.
+export async function getInfluencerCommissionPayments(colaboradorId: number, periodo?: { fecha_desde: string; fecha_hasta: string }) {
+  const query = periodo
+    ? `?fecha_desde=${encodeURIComponent(periodo.fecha_desde)}&fecha_hasta=${encodeURIComponent(periodo.fecha_hasta)}`
+    : '';
   return apiFetch(`/cupones/colaboradores/${colaboradorId}/comisiones-pagos${query}`);
 }
 
-export async function createInfluencerCommissionPayment(colaboradorId: number, data: { fecha_corte: string; referencia: string; comprobante_key: string; observaciones?: string }) {
+export async function createInfluencerCommissionPayment(colaboradorId: number, data: { fecha_desde: string; fecha_hasta: string; referencia: string; comprobante_key: string; observaciones?: string }) {
   return apiFetch(`/cupones/colaboradores/${colaboradorId}/comisiones-pagos`, { method: 'POST', body: JSON.stringify(data) });
 }
 
@@ -876,13 +964,12 @@ export async function getTasaActiva() {
     const resp = await fetch(publicUrl, { method: 'GET', headers: { 'Content-Type': 'application/json' } });
     if (resp.ok) {
       const body = await resp.json();
-      // Si el endpoint devuelve { active: null, message: ... } tratamos como no encontrada
-      if (body && body.active) {
-        const activa = body.active;
-        const monto = typeof activa.monto === 'number' ? activa.monto : (activa.monto ? Number(String(activa.monto).replace(',', '.')) : null);
-        return { ...activa, monto };
-      }
-      return null;
+      // Si el endpoint devuelve { active: null, message: ... } no hay tasa activa.
+      // Si hay, el backend devuelve la tasa directamente ({ id, monto, simbolo, ... }).
+      if (!body || body.active === null) return null;
+      const activa = body.active || body;
+      const monto = typeof activa.monto === 'number' ? activa.monto : (activa.monto ? Number(String(activa.monto).replace(',', '.')) : null);
+      return monto != null && Number.isFinite(monto) && monto > 0 ? { ...activa, monto } : null;
     }
   } catch (e) {
     // silent, fallback abajo
@@ -937,11 +1024,18 @@ export async function getCachedTasaActiva(ttl = 60000) {
   }
 }
 
-export async function createTasaCambio(data: { monto: number | string; simbolo: string; descripcion?: string }) {
+type TasaCambioSaveResponse = { pedidos_actualizados_tasa?: number };
+
+export async function createTasaCambio(
+  data: { monto: number | string; simbolo: string; descripcion?: string; activo?: boolean }
+): Promise<TasaCambioSaveResponse> {
   return apiFetch(`/tasas-cambio`, { method: 'POST', body: JSON.stringify(data) });
 }
 
-export async function updateTasaCambio(id: number, data: { monto?: number | string; simbolo?: string; descripcion?: string }) {
+export async function updateTasaCambio(
+  id: number,
+  data: { monto?: number | string; simbolo?: string; descripcion?: string; activo?: boolean }
+): Promise<TasaCambioSaveResponse> {
   return apiFetch(`/tasas-cambio/${id}`, { method: 'PUT', body: JSON.stringify(data) });
 }
 
@@ -1025,6 +1119,17 @@ export async function updatePedidoAjustes(id: number, ajustes: any[]) {
   });
 }
 
+export async function applyCouponToPedido(id: number, codigo: string) {
+  return apiFetch(`/pedidos-venta/${id}/cupon`, {
+    method: 'PUT',
+    body: JSON.stringify({ codigo }),
+  });
+}
+
+export async function removeCouponFromPedido(id: number) {
+  return apiFetch(`/pedidos-venta/${id}/cupon`, { method: 'DELETE' });
+}
+
 /**
  * Completar pedido de forma atómica (optimizado)
  * Endpoint: POST /api/pedidos-venta/:id/completar-todo-atomico
@@ -1082,8 +1187,10 @@ export async function completarPedidoAtomico(
       const hasPago = Object.prototype.hasOwnProperty.call(pagoOrOptions, 'pago');
       const hasAjustes = Object.prototype.hasOwnProperty.call(pagoOrOptions, 'ajustes');
       if (hasPago || hasAjustes) {
-        if (hasPago) pago = pagoOrOptions.pago;
-        if (hasAjustes) ajustes = pagoOrOptions.ajustes;
+        // Ya se revisó arriba que trae `pago` y/o `ajustes` (TypeScript no lo deduce de hasOwnProperty)
+        const opciones = pagoOrOptions as { pago?: any; ajustes?: any };
+        if (hasPago) pago = opciones.pago;
+        if (hasAjustes) ajustes = opciones.ajustes;
       } else {
         pago = pagoOrOptions;
       }
@@ -1126,6 +1233,11 @@ export async function cancelarPedidoVenta(id: number) {
   return apiFetch(`/pedidos-venta/${id}/cancelar`, { method: 'POST' });
 }
 
+// Activar de nuevo un pedido cancelado (vuelve a Pendiente): POST /api/pedidos-venta/:id/reactivar
+export async function reactivarPedidoVenta(id: number) {
+  return apiFetch(`/pedidos-venta/${id}/reactivar`, { method: 'POST' });
+}
+
 // Envío público de pedido (sin Authorization). Útil para checkout público que no requiere token.
 export async function createPedidoVentaPublic(data: any) {
   const normalizePhoneForWhatsapp = (value: string) => {
@@ -1148,6 +1260,7 @@ export async function createPedidoVentaPublic(data: any) {
     if (!Number.isFinite(n) || n <= 0) {
       throw new Error('tasa_cambio_monto inválida');
     }
+
     payload.tasa_cambio_monto = n;
   }
 
@@ -1226,8 +1339,13 @@ export async function createPedidoVentaPublic(data: any) {
   }
 
   // Validación previa: campos básicos requeridos por el frontend
-  if (!payload.nombre_cliente || String(payload.nombre_cliente).trim() === '') throw new Error('nombre_cliente requerido');
-  if (!payload.telefono || String(payload.telefono).trim() === '') throw new Error('telefono requerido');
+  if (!payload.nombre_cliente || String(payload.nombre_cliente).trim() === '') {
+    throw new Error('nombre_cliente requerido');
+  }
+  if (!payload.telefono || String(payload.telefono).trim() === '') {
+    throw new Error('telefono requerido');
+  }
+  if (!payload.cedula || String(payload.cedula).trim() === '') throw new Error('cedula requerida');
   const lines = Array.isArray(payload.lineas) ? payload.lineas : [];
   if (lines.length === 0) throw new Error('lineas requeridas');
 
@@ -1237,9 +1355,10 @@ export async function createPedidoVentaPublic(data: any) {
   if (payload.cliente_id !== undefined && payload.cliente_id !== null && payload.cliente_id !== '') {
     finalPayload.cliente_id = Number(payload.cliente_id);
   }
-  finalPayload.nombre_cliente = payload.nombre_cliente;
-  finalPayload.telefono = normalizePhoneForWhatsapp(payload.telefono);
+  if (payload.nombre_cliente) finalPayload.nombre_cliente = String(payload.nombre_cliente).trim();
+  if (payload.telefono) finalPayload.telefono = normalizePhoneForWhatsapp(payload.telefono);
   if (payload.cedula !== undefined) finalPayload.cedula = payload.cedula;
+  if (payload.entrega !== undefined) finalPayload.entrega = payload.entrega;
   finalPayload.lineas = lines.map((l: any) => {
     const base: any = { producto_id: l.producto_id ?? l.productId ?? l.id, cantidad: Number(l.cantidad ?? 0) };
     if (l.precio_unitario !== undefined && l.precio_unitario !== null) base.precio_unitario = Number(l.precio_unitario);
@@ -1335,11 +1454,76 @@ export async function createPedidoVentaPublic(data: any) {
   }
   return body;
 }
+
+export interface Sucursal {
+  id: number;
+  nombre: string;
+  direccion: string;
+  activa?: boolean;
+}
+
+export async function getSucursalesActivas(): Promise<Sucursal[]> {
+  const response = await fetch(`${API_URL}/sucursales/activas`, {
+    method: 'GET',
+    headers: { 'Content-Type': 'application/json' },
+  });
+  if (!response.ok) throw new Error(await response.text());
+  const rows = await response.json();
+  if (!Array.isArray(rows)) throw new Error('La respuesta de sucursales no es válida');
+  return rows;
+}
+
+export async function getSucursales(): Promise<Sucursal[]> {
+  return apiFetch('/sucursales');
+}
+
+export async function createSucursal(data: Pick<Sucursal, 'nombre' | 'direccion'>): Promise<Sucursal> {
+  return apiFetch('/sucursales', { method: 'POST', body: JSON.stringify(data) });
+}
+
+export async function updateSucursal(id: number, data: Pick<Sucursal, 'nombre' | 'direccion'> & { activa: boolean }): Promise<Sucursal> {
+  return apiFetch(`/sucursales/${id}`, { method: 'PUT', body: JSON.stringify(data) });
+}
+
+export async function deleteSucursal(id: number): Promise<{ success: boolean }> {
+  return apiFetch(`/sucursales/${id}`, { method: 'DELETE' });
+}
 // src/integrations/api.ts
 
 const API_URL = import.meta.env.VITE_API_URL || "http://localhost:3000/api";
-const WAHA_URL = (import.meta.env.VITE_WHATSAPP_API_URL || '').replace(/\/$/, '');
-const WAHA_API_KEY = import.meta.env.VITE_WAHA_API_KEY || '';
+
+// "Avísame cuando llegue" (tienda, sin sesión)
+export async function crearAvisoLlegada(productoId: number, nombre: string, telefono: string) {
+  const res = await fetch(`${API_URL}/avisos-llegada`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ producto_id: productoId, nombre, telefono }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body?.error || 'No pudimos guardar tu aviso. Inténtalo de nuevo.');
+  return body;
+}
+
+// Panel: clientes esperando un perfume
+export interface AvisoLlegada {
+  id: number;
+  producto_id: number;
+  producto_nombre: string;
+  image_url?: string | null;
+  nombre: string;
+  telefono: string;
+  estado: 'esperando' | 'avisado' | 'descartado';
+  creado_en: string;
+  avisado_en: string | null;
+  disponible: boolean;
+}
+export interface RankingAviso { producto_id: number; producto_nombre: string; esperando: number; desde: string; disponible: boolean }
+export async function getAvisosLlegada(estado: 'esperando' | 'avisado' | 'descartado' = 'esperando'): Promise<{ avisos: AvisoLlegada[]; ranking: RankingAviso[] }> {
+  return apiFetch(`/avisos-llegada?estado=${estado}`);
+}
+export async function setEstadoAvisoLlegada(id: number, estado: 'esperando' | 'avisado' | 'descartado') {
+  return apiFetch(`/avisos-llegada/${id}`, { method: 'PATCH', body: JSON.stringify({ estado }) });
+}
 
 function getToken() {
   return localStorage.getItem("jwt_token");
@@ -1361,15 +1545,23 @@ async function apiFetch(endpoint: string, options: RequestInit = {}) {
     const err = new Error(txt || res.statusText);
     (err as any).status = res.status;
     if (res.status === 401) {
-      try { localStorage.removeItem('jwt_token'); } catch (e) { }
-      // Si la 401 ocurre y NO estamos en la página pública (hero -> '/'),
-      // redirigimos al login para forzar re-autenticación. Si estamos en
-      // el landing público, no forzamos navegación (permitir vista pública).
+      try { localStorage.removeItem('jwt_token'); localStorage.removeItem('user_permissions'); } catch (e) { }
+      // Si la 401 ocurre en el panel, redirigimos al login para re-autenticar.
+      // En la tienda pública (inicio, categorías, nosotros, rastreo) NUNCA
+      // mandamos al cliente al login: antes pasaba en /categoria/... al enviar el pedido.
       try {
         if (typeof window !== 'undefined') {
           const path = window.location.pathname || '/';
-          const isHero = path === '/';
-          if (!isHero) {
+          const isTiendaPublica = path === '/'
+            || path.startsWith('/categoria/')
+            || path.startsWith('/perfume/')
+            || path === '/about'
+            || path === '/comunidad'
+            || path === '/terminos'
+            || path === '/privacidad'
+            || path === '/rastreo'
+            || path === '/login';
+          if (!isTiendaPublica) {
             // Reemplazar la entrada de navegación para evitar volver atrás
             window.location.replace('/login');
             // no continuar, lanzamos el error para que el caller también lo maneje
@@ -1416,6 +1608,87 @@ export async function deleteMensajeCintillo(id: number) {
   return apiFetch(`/cintillo/${id}`, { method: 'DELETE' });
 }
 
+// Descuento al mayor: reglas editables en el panel
+export interface NivelDescuentoMayor {
+  desde: number;
+  porcentaje: number;
+}
+
+export interface ConfigDescuentoMayor {
+  activo: boolean;
+  niveles: NivelDescuentoMayor[];
+  tamanos_ml: number[];
+  actualizado_en?: string | null;
+}
+
+export async function getDescuentoMayorPublic(): Promise<ConfigDescuentoMayor> {
+  const response = await fetch(`${API_URL}/descuento-mayor/activo`);
+  if (!response.ok) throw new Error('No se pudo cargar el descuento al mayor');
+  return response.json();
+}
+
+// Nota, total y resumen (Gemini) de las reseñas de Google Maps (página Comunidad). null = sin datos.
+export type ResumenGoogle = { texto: string; aviso: string; reportar: string | null };
+export type ResenaGoogle = {
+  autor: string;
+  perfil: string | null;
+  foto: string | null;
+  estrellas: number;
+  texto: string;
+  hace: string;
+  enlace: string | null;
+  reportar: string | null;
+};
+export type ResenasGoogle = {
+  nota: number | null;
+  total: number;
+  enlace: string | null;
+  resumen: ResumenGoogle | null;
+  // Hasta 5 reseñas que elige Google; puede faltar si el servidor es viejo
+  resenas?: ResenaGoogle[];
+};
+
+export async function getResenasGoogle(): Promise<ResenasGoogle | null> {
+  try {
+    const response = await fetch(`${API_URL}/resenas-google`);
+    if (!response.ok) return null;
+    const datos = await response.json();
+    if (!datos || typeof datos !== 'object') return null;
+    return datos;
+  } catch {
+    return null;
+  }
+}
+
+export async function getDescuentoMayorConfig(): Promise<ConfigDescuentoMayor> {
+  return apiFetch('/descuento-mayor');
+}
+
+export async function saveDescuentoMayorConfig(data: ConfigDescuentoMayor): Promise<ConfigDescuentoMayor> {
+  return apiFetch('/descuento-mayor', { method: 'PUT', body: JSON.stringify(data) });
+}
+
+// Quitar (aplicar=false) o volver a aplicar el descuento al mayor de un pedido, p. ej. pago con Cashea
+// Corregir el método de entrega de un pedido (tienda / envío nacional / delivery). No cambia montos.
+export interface EntregaPedidoInput {
+  tipo: 'tienda' | 'envio_nacional' | 'delivery';
+  sucursal_id?: number;
+  estado?: string;
+  ciudad?: string;
+  transportista?: 'MRW' | 'ZOOM' | 'OTRA';
+  transportista_otro?: string;
+  agencia_codigo?: string;
+  agencia_direccion?: string;
+  ubicacion_link?: string;
+}
+export async function setEntregaPedido(pedidoId: number, data: EntregaPedidoInput): Promise<{ id: number; tipo_entrega: string; datos_entrega: any }> {
+  return apiFetch(`/pedidos-venta/${pedidoId}/entrega`, { method: 'PUT', body: JSON.stringify(data) });
+}
+
+export async function setDescuentoMayorPedido(pedidoId: number, aplicar: boolean) {
+  return apiFetch(`/pedidos-venta/${pedidoId}/descuento-mayor`, { method: 'PUT', body: JSON.stringify({ aplicar }) });
+}
+
 // Image upload to MinIO/S3
 export async function uploadImage(file: File) {
   const formData = new FormData();
@@ -1443,124 +1716,16 @@ export async function uploadImage(file: File) {
 
 export { apiFetch, API_URL, getToken };
 
-function wahaConfigError(context: string) {
-  const host = typeof window !== 'undefined' ? window.location.host : 'unknown-host';
-  const mode = import.meta.env.MODE || 'unknown-mode';
-  return new Error(
-    `[${context}] VITE_WHATSAPP_API_URL no configurado. WAHA_URL="${WAHA_URL}" MODE="${mode}" HOST="${host}"`,
-  );
-}
-
-async function wahaFetch(path: string, options: RequestInit = {}) {
-  if (!WAHA_URL) throw wahaConfigError('wahaFetch');
-  const headers: HeadersInit = {
-    'Content-Type': 'application/json',
-    ...(WAHA_API_KEY ? { 'X-Api-Key': WAHA_API_KEY } : {}),
-    ...(options.headers || {}),
-  };
-  const res = await fetch(`${WAHA_URL}${path}`, {
-    ...options,
-    headers,
-  });
-  const raw = await res.text();
-  let body: any = null;
-  try {
-    body = raw ? JSON.parse(raw) : null;
-  } catch (error) {
-    body = null;
-  }
-
-  if (!res.ok) {
-    const detail = {
-      url: `${WAHA_URL}${path}`,
-      method: options.method || 'GET',
-      status: res.status,
-      statusText: res.statusText,
-      requestHeaders: headers,
-      requestBody: typeof options.body === 'string' ? options.body : '[non-string body]',
-      responseBodyParsed: body,
-      responseBodyRaw: raw,
-    };
-
-    try {
-      // eslint-disable-next-line no-console
-      console.error('[WAHA] request failed', detail);
-    } catch (error) {
-      // ignore console serialization errors
-    }
-
-    throw new Error(
-      body?.message ||
-      body?.error ||
-      `WAHA error ${res.status} ${res.statusText} on ${options.method || 'GET'} ${path}`,
-    );
-  }
-  return body;
-}
-
-function mapWahaSessionStatus(sessionData: any, qrData: any, sessionName: string) {
-  return {
-    ready: sessionData?.status === 'WORKING',
-    hasQr: Boolean(qrData?.data || qrData?.qr),
-    qrImage: qrData?.data ? `data:image/png;base64,${qrData.data}` : null,
-    qrRaw: qrData?.qr || null,
-    session: sessionName,
-    device: {
-      wid: sessionData?.me?.id || null,
-      phone: sessionData?.me?.id ? String(sessionData.me.id).replace('@c.us', '') : null,
-      pushname: sessionData?.me?.pushName || null,
-      platform: sessionData?.engine?.engine || null,
-    },
-    statusCode: (sessionData?.status || 'STOPPED').toLowerCase(),
-    statusMessage: `Estado de sesion: ${sessionData?.status || 'STOPPED'}`,
-    events: {
-      lastReadyAt: null,
-      lastDisconnectedAt: null,
-      lastAuthFailureAt: null,
-      lastAuthFailureMessage: null,
-    },
-    lastSendAttempt: null,
-  };
-}
+// WhatsApp: la página ya NO habla directo con WAHA ni lleva su clave (quedaba a la vista
+// de cualquiera). Todo pasa por nuestro servidor, que exige sesión y tiene el interruptor WAHA_ACTIVO.
 
 export async function getWhatsAppSessionStatus(session?: string) {
-  if (WAHA_URL) {
-    const sessionName = (session || 'default').trim() || 'default';
-    let sessionData: any = null;
-    try {
-      sessionData = await wahaFetch(`/api/sessions/${encodeURIComponent(sessionName)}`);
-    } catch (error: any) {
-      if (!String(error?.message || '').toLowerCase().includes('not found')) throw error;
-      await wahaFetch('/api/sessions', {
-        method: 'POST',
-        body: JSON.stringify({ name: sessionName }),
-      });
-      await wahaFetch(`/api/sessions/${encodeURIComponent(sessionName)}/start`, { method: 'POST' });
-      sessionData = await wahaFetch(`/api/sessions/${encodeURIComponent(sessionName)}`);
-    }
-
-    if (sessionData?.status === 'STOPPED' || sessionData?.status === 'FAILED') {
-      await wahaFetch(`/api/sessions/${encodeURIComponent(sessionName)}/start`, { method: 'POST' });
-      sessionData = await wahaFetch(`/api/sessions/${encodeURIComponent(sessionName)}`);
-    }
-
-    let qrData = null;
-    if (sessionData?.status === 'SCAN_QR_CODE') {
-      qrData = await wahaFetch(`/api/${encodeURIComponent(sessionName)}/auth/qr`);
-    }
-    return mapWahaSessionStatus(sessionData, qrData, sessionName);
-  }
-
   const query = session ? `?session=${encodeURIComponent(session)}` : '';
   const body = await apiFetch(`/whatsapp/session/status${query}`);
   return body?.data || body;
 }
 
 export async function disconnectWhatsAppSession(session?: string) {
-  if (WAHA_URL) {
-    const sessionName = (session || 'default').trim() || 'default';
-    return wahaFetch(`/api/sessions/${encodeURIComponent(sessionName)}/logout`, { method: 'POST' });
-  }
   const body = await apiFetch('/whatsapp/session/disconnect', {
     method: 'POST',
     body: JSON.stringify(session ? { session } : {}),
@@ -1569,19 +1734,6 @@ export async function disconnectWhatsAppSession(session?: string) {
 }
 
 export async function resetWhatsAppSessionStorage(session?: string) {
-  if (WAHA_URL) {
-    const sessionName = (session || 'default').trim() || 'default';
-    try {
-      await wahaFetch(`/api/sessions/${encodeURIComponent(sessionName)}`, { method: 'DELETE' });
-    } catch (error) {
-      // ignore if not found
-    }
-    await wahaFetch('/api/sessions', {
-      method: 'POST',
-      body: JSON.stringify({ name: sessionName }),
-    });
-    return wahaFetch(`/api/sessions/${encodeURIComponent(sessionName)}/start`, { method: 'POST' });
-  }
   const body = await apiFetch('/whatsapp/session/reset-storage', {
     method: 'POST',
     body: JSON.stringify(session ? { session } : {}),
@@ -1595,24 +1747,6 @@ export async function recoverWhatsAppProfileLock() {
 }
 
 export async function generateWhatsAppNewQr(session?: string) {
-  if (WAHA_URL) {
-    const sessionName = (session || 'default').trim() || 'default';
-    try {
-      await wahaFetch(`/api/sessions/${encodeURIComponent(sessionName)}/logout`, { method: 'POST' });
-    } catch (error) {
-      // ignore if not found
-    }
-    try {
-      await wahaFetch('/api/sessions', {
-        method: 'POST',
-        body: JSON.stringify({ name: sessionName }),
-      });
-    } catch (error) {
-      // ignore if already exists
-    }
-    await wahaFetch(`/api/sessions/${encodeURIComponent(sessionName)}/start`, { method: 'POST' });
-    return getWhatsAppSessionStatus(sessionName);
-  }
   const body = await apiFetch('/whatsapp/session/new-qr', {
     method: 'POST',
     body: JSON.stringify(session ? { session } : {}),
@@ -1621,9 +1755,6 @@ export async function generateWhatsAppNewQr(session?: string) {
 }
 
 export async function getIncomingWhatsAppMessages() {
-  if (WAHA_URL) {
-    return [];
-  }
   const body = await apiFetch('/whatsapp/messages/incoming');
   return body?.data || [];
 }
@@ -1633,31 +1764,22 @@ export async function getOutboundOrderWhatsAppMessages() {
   return body?.data || [];
 }
 
-export async function listWahaChats(session?: string) {
-  if (!WAHA_URL) return [];
-  const sessionName = (session || 'default').trim() || 'default';
-  const body = await wahaFetch(`/api/${encodeURIComponent(sessionName)}/chats`);
-  return Array.isArray(body) ? body : body?.data || [];
+// La lista de chats solo existía hablando directo con WAHA; ya no está disponible.
+export async function listWahaChats(_session?: string) {
+  return [];
 }
 
-export async function listWahaMessages(session?: string, chatId?: string) {
-  if (!WAHA_URL) return [];
-  const sessionName = (session || 'default').trim() || 'default';
-  if (!chatId) return [];
-  const body = await wahaFetch(
-    `/api/${encodeURIComponent(sessionName)}/chats/${encodeURIComponent(chatId)}/messages`,
-  );
-  return Array.isArray(body) ? body : body?.data || [];
+export async function listWahaMessages(_session?: string, _chatId?: string) {
+  return [];
 }
 
 export async function sendWahaTextMessage(session: string, to: string, text: string) {
-  if (!WAHA_URL) throw wahaConfigError('sendWahaTextMessage');
-  const cleanSession = (session || 'default').trim() || 'default';
-  const chatId = to.includes('@') ? to : `${to.replace(/\D/g, '')}@c.us`;
-  return wahaFetch('/api/sendText', {
+  const body = await apiFetch('/whatsapp/send', {
     method: 'POST',
-    body: JSON.stringify({ session: cleanSession, chatId, text }),
+    body: JSON.stringify({ session, to, text }),
   });
+  if (body?.data?.skipped) throw new Error('WhatsApp está desactivado');
+  return body?.data || body;
 }
 
 export async function login(email: string, password: string) {
@@ -1669,7 +1791,18 @@ export async function login(email: string, password: string) {
   if (!res.ok) throw new Error(await res.text());
   const data = await res.json();
   if (data.token) {
+    // Permisos guardados de la sesión anterior (quizás de otra persona en la misma tablet): fuera
+    try { localStorage.removeItem("user_permissions"); } catch (e) { /* noop */ }
     localStorage.setItem("jwt_token", data.token);
   }
   return data;
+}
+
+// Reporte de métodos de entrega y de dónde nos compran (estado/ciudad de envíos nacionales)
+export async function getReporteEntregas(fechaInicio?: string, fechaFin?: string) {
+  const params = new URLSearchParams();
+  if (fechaInicio) params.set('fecha_inicio', fechaInicio);
+  if (fechaFin) params.set('fecha_fin', fechaFin);
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  return apiFetch(`/pedidos-venta/reportes-entregas${qs}`);
 }

@@ -1,12 +1,14 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { lineasConSets, NOMBRE_SET, type EtiquetaSet } from '@/lib/setsPedido';
 import { Layout } from "@/components/Layout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { getPedidosStats, getPedidosPaginated, getPedidos, getPedidoVenta, completarPedidoVenta, cancelarPedidoVenta, API_URL, getToken, createPago, updatePedidoAjustes, getBancos, getFormasPago, apiFetch, getTasaBySimbolo, getTasasCambio, getPagosByPedido, getPagos, getProducto, getOrdenProduccionDetailed, createProduccion, getAlmacenes, getFormula, getProductos, getFormulas, getCatalogoPaginated, completarOrdenProduccion, searchPedidos, getPedidosCuponesResumen } from "@/integrations/api";
+import { getPedidosStats, getPedidosPaginated, getPedidoVenta, completarPedidoVenta, cancelarPedidoVenta, API_URL, getToken, createPago, updatePedidoAjustes, applyCouponToPedido, removeCouponFromPedido, getBancos, getFormasPago, apiFetch, getTasaBySimbolo, getTasasCambio, getPagosByPedido, getPagos, getProducto, getOrdenProduccionDetailed, createProduccion, getAlmacenes, getFormula, getProductos, getFormulas, getCatalogoPaginated, getProductosParaPedido, reactivarPedidoVenta, completarOrdenProduccion, searchPedidos, getPedidosCuponesResumen, setDescuentoMayorPedido } from "@/integrations/api";
 import PaymentByBank from '@/components/PaymentByBank';
 import { parseApiError, getImageUrl } from '@/lib/utils';
-import { Eye, ChevronLeft, ChevronRight, Loader2, User, Phone, FileText, TicketPercent } from 'lucide-react';
+import { Eye, ChevronLeft, ChevronRight, Loader2, User, Phone, FileText, TicketPercent, ClipboardCopy, Store, Truck, Bike, Pencil, Search } from 'lucide-react';
+import EditarEntregaDialog from '@/components/EditarEntregaDialog';
 import { TableSkeleton } from '@/components/admin-skeletons';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -21,6 +23,8 @@ import { Button } from "@/components/ui/button";
 import { Badge } from '@/components/ui/badge';
 import { format } from 'date-fns';
 import { toast } from "sonner";
+import ResumenTamanos from '@/components/ResumenTamanos';
+import { ordenarPorTamano } from '@/lib/pedidoTamanos';
 
 type AjusteDraft = {
   id?: number | string;
@@ -70,6 +74,125 @@ const computeAjustesSummary = (base: number, list: AjusteDraft[]): AjustesSummar
   };
 };
 
+// Método de entrega con su propio color: morado tienda, turquesa envío nacional, rosado delivery (versión suave,
+// estilo nuevo del panel 2026-11-22).
+// Colores distintos a los de los estados (ámbar, azul, verde, rojo) y al del cupón.
+type EntregaInfo = { etiqueta: string; Icono: typeof Store; etiquetaClase: string; cajaClase: string };
+const entregaInfo = (pedido: any): EntregaInfo | null => {
+  const type = String(pedido?.tipo_entrega || '');
+  if (!type) return null;
+  const details = pedido?.datos_entrega || {};
+  if (type === 'tienda') {
+    return { etiqueta: 'Retiro en tienda', Icono: Store, etiquetaClase: 'border border-violet-500/25 bg-violet-500/[0.07] text-violet-700', cajaClase: 'border-violet-500/20 bg-violet-500/[0.05] text-foreground' };
+  }
+  if (type === 'envio_nacional') {
+    const carrier = details.transportista === 'OTRA' ? details.transportista_otro || 'Otra' : details.transportista || 'MRW';
+    return { etiqueta: `Envío nacional · ${carrier}`, Icono: Truck, etiquetaClase: 'border border-cyan-600/25 bg-cyan-600/[0.07] text-cyan-800', cajaClase: 'border-cyan-600/20 bg-cyan-600/[0.05] text-foreground' };
+  }
+  if (type === 'delivery') {
+    return { etiqueta: 'Delivery', Icono: Bike, etiquetaClase: 'border border-pink-600/25 bg-pink-600/[0.06] text-pink-700', cajaClase: 'border-pink-600/20 bg-pink-600/[0.05] text-foreground' };
+  }
+  return { etiqueta: type, Icono: Truck, etiquetaClase: 'border border-border bg-card text-foreground', cajaClase: 'border-border bg-card text-foreground' };
+};
+
+// Fidelización: cuántos pedidos completados lleva el cliente y cuánto ha comprado (con descuentos, sin delivery)
+function ClienteHistorialBadge({ historial }: { historial?: { pedidos_completados: number; monto_total: number } | null }) {
+  if (!historial) return null;
+  const n = Number(historial.pedidos_completados || 0);
+  if (n === 0) {
+    return <span className="whitespace-nowrap rounded-full bg-sky-100 px-2 py-[3px] text-[11px] font-semibold text-sky-800">Cliente nuevo</span>;
+  }
+  const monto = `$${Number(historial.monto_total || 0).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const frecuente = n >= 5;
+  return (
+    <span
+      title={`Ha comprado ${monto} en ${n} pedido${n === 1 ? '' : 's'} completado${n === 1 ? '' : 's'}`}
+      className={`whitespace-nowrap rounded-full px-2 py-[3px] text-[11px] font-semibold ${frecuente ? 'bg-[#CA9E67] text-white' : 'bg-amber-100 text-amber-900'}`}
+    >
+      {frecuente ? '★ ' : ''}{n} pedido{n === 1 ? '' : 's'} completado{n === 1 ? '' : 's'} · {monto}
+    </span>
+  );
+}
+
+function EntregaBadge({ pedido, className = '' }: { pedido: any; className?: string }) {
+  const info = entregaInfo(pedido);
+  if (!info) return null;
+  const { Icono } = info;
+  return (
+    <span className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2 py-[3px] text-[11px] font-semibold ${info.etiquetaClase} ${className}`}>
+      <Icono className="h-3 w-3 shrink-0" />
+      {info.etiqueta}
+    </span>
+  );
+}
+
+function DireccionResumen({ direccion }: { direccion: string }) {
+  const [expandida, setExpandida] = useState(false);
+  const puedeExpandir = direccion.length > 100;
+  return (
+    <div className="mt-0.5 max-w-3xl text-[11px] leading-snug opacity-80">
+      <p
+        className="break-words"
+        style={!expandida && puedeExpandir ? {
+          display: '-webkit-box',
+          WebkitBoxOrient: 'vertical',
+          WebkitLineClamp: 1,
+          overflow: 'hidden',
+        } : undefined}
+      >
+        {direccion}
+      </p>
+      {puedeExpandir && (
+        <button
+          type="button"
+          className="mt-0.5 font-semibold text-current underline decoration-current/40 underline-offset-2 hover:decoration-current"
+          onClick={() => setExpandida((actual) => !actual)}
+        >
+          {expandida ? 'Ver menos' : 'Ver más'}
+        </button>
+      )}
+    </div>
+  );
+}
+
+// Líneas del método de entrega para el mensaje de WhatsApp (mismos datos que el detalle del pedido)
+// Monto en $ con 2 decimales (acepta números o textos como "5.40"); "—" si no hay dato
+const fmtDinero = (valor: any): string => {
+  if (valor === null || valor === undefined || valor === '') return '—';
+  const n = Number(valor);
+  return Number.isFinite(n) ? `$${n.toFixed(2)}` : String(valor);
+};
+
+const buildDeliveryLines = (pedido: any): string[] => {
+  const type = String(pedido?.tipo_entrega || '');
+  if (!type) return [];
+  const details = pedido?.datos_entrega || {};
+  const lines = ['🚚 *Método de entrega*'];
+  if (type === 'tienda') {
+    lines.push('🏬 Retiro en tienda');
+    if (details.sucursal_nombre) lines.push(details.sucursal_nombre);
+    if (details.sucursal_direccion) lines.push(`📍 ${details.sucursal_direccion}`);
+  } else if (type === 'envio_nacional') {
+    const carrier = details.transportista === 'OTRA' ? details.transportista_otro || 'Otra' : details.transportista || 'MRW';
+    const agencyCode = details.agencia_codigo || details.agencia_mrw_codigo;
+    const agencyAddress = details.agencia_direccion || details.agencia_mrw_direccion;
+    lines.push(`📦 Envío nacional por ${carrier}`);
+    if (details.estado) lines.push(`🏙️ ${details.ciudad ? `${details.ciudad}, ` : ""}${details.estado}`);
+    if (agencyCode) lines.push(`Agencia: ${agencyCode}`);
+    if (agencyAddress) lines.push(`📍 ${agencyAddress}`);
+  } else if (type === 'delivery') {
+    const locationLink = details.ubicacion_link
+      || (details.ubicacion_latitud != null && details.ubicacion_longitud != null
+        ? `https://www.google.com/maps/search/?api=1&query=${details.ubicacion_latitud},${details.ubicacion_longitud}`
+        : null);
+    lines.push('🛵 Delivery');
+    if (locationLink) lines.push(`📍 Ubicación: ${locationLink}`);
+  } else {
+    lines.push(type);
+  }
+  return lines;
+};
+
 const adaptAjusteFromApi = (aj: any): AjusteDraft => {
   const tipo = String(aj?.tipo || '').toLowerCase() === 'recargo' ? 'recargo' : 'descuento';
   const modo = String(aj?.modo || '').toLowerCase() === 'monto' ? 'monto' : 'porcentaje';
@@ -84,10 +207,23 @@ const adaptAjusteFromApi = (aj: any): AjusteDraft => {
   };
 };
 
+// Página guardada de cada pestaña de Pedidos (dura mientras la pestaña del navegador esté abierta)
+const CLAVE_PAGINAS_PEDIDOS = 'mirra_pedidos_paginas';
+function leerPaginasPedidos(): Record<string, number> {
+  try {
+    const d = JSON.parse(sessionStorage.getItem(CLAVE_PAGINAS_PEDIDOS) || '{}');
+    return d && typeof d === 'object' ? d : {};
+  } catch { return {}; }
+}
+
 export default function Pedidos() {
   const [pedidos, setPedidos] = useState<any[]>([]);
-  const [page, setPage] = useState(1);
+  // Cada pestaña (Todos, Pendiente, ...) recuerda su propia página mientras el navegador siga abierto
+  const paginasPorPestana = useRef<Record<string, number>>(leerPaginasPedidos());
+  const [page, setPage] = useState(() => paginasPorPestana.current[''] || 1);
   const [totalPages, setTotalPages] = useState(1);
+  // A qué pestaña/filtro corresponde totalPages (para no usar el de la pestaña anterior)
+  const [paginacionDe, setPaginacionDe] = useState('');
   const [totalOrders, setTotalOrders] = useState(0);
   const [limit] = useState(12);
   const [loading, setLoading] = useState(true);
@@ -222,6 +358,7 @@ export default function Pedidos() {
         if (res && typeof res === 'object' && !Array.isArray(res)) {
           setTotalPages(res.totalPages || 1);
           setTotalOrders(res.total || list.length);
+          setPaginacionDe(`${selectedStatus}|${conCupon}`);
         }
 
         // Construir mapa de pagos
@@ -240,69 +377,67 @@ export default function Pedidos() {
     })();
   }, [navigate, page, limit, selectedStatus, searchTerm, conCupon]);
 
-  // Obtener pedidos paginados o resultados de búsqueda
+  // Resultados de búsqueda. La búsqueda la hace el servidor (/pedidos-venta/buscar) y devuelve solo
+  // los pedidos que coinciden; antes se descargaban TODOS los pedidos en cada búsqueda.
+  // Sin búsqueda, la lista paginada la carga el efecto de arriba (una sola vez, no dos).
   useEffect(() => {
-    const fetchPedidos = async () => {
+    const term = searchTerm.trim();
+    if (!term) {
+      setSearchResults([]);
+      return;
+    }
+    let vigente = true;
+    const debounceTimer = setTimeout(async () => {
       setLoading(true);
       try {
-        if (searchTerm.trim()) {
-          const term = searchTerm.trim().toLowerCase();
-          const compactTerm = term.replace(/[^a-z0-9]/g, '');
-          const digitTerm = term.replace(/\D/g, '');
-          const all = await getPedidos();
-          const allList = Array.isArray(all) ? all : (all?.data || []);
-          const list = allList.filter((p: any) => {
-            const nombre = (p?.nombre_cliente || p?.cliente_nombre || p?.cliente?.nombre || '').toLowerCase();
-            const cedula = String(p?.cedula || p?.cliente_cedula || p?.cliente?.cedula || '').toLowerCase();
-            const telefono = String(p?.telefono || p?.cliente_telefono || p?.cliente?.telefono || '').toLowerCase();
-            const id = String(p?.id || '');
-            const cedulaCompact = cedula.replace(/[^a-z0-9]/g, '');
-            const telefonoDigits = telefono.replace(/\D/g, '');
-            return nombre.includes(term)
-              || cedula.includes(term)
-              || telefono.includes(term)
-              || (compactTerm.length >= 5 && cedulaCompact.includes(compactTerm))
-              || (digitTerm.length >= 7 && telefonoDigits.includes(digitTerm))
-              || id === term;
-          });
-          setSearchResults(list);
-          const shown = selectedStatus
-            ? list.filter((p: any) => String(p?.estado || p?.status || '').toLowerCase() === selectedStatus.toLowerCase())
-            : list;
-          const shownFinal = conCupon
-            ? shown.filter((p: any) => Boolean(p?.cupon_codigo))
-            : shown;
-          setPedidos(shownFinal);
-          setTotalOrders(shownFinal.length);
-          setTotalPages(1);
-        } else {
-          setSearchResults([]);
-          // Si no hay búsqueda, usar la paginación normal
-          const { data, total } = await getPedidosPaginated(page, limit, selectedStatus, conCupon);
-          setPedidos(data);
-          setTotalOrders(total);
-          setTotalPages(Math.ceil(total / limit));
-        }
+        const res: any = await searchPedidos(term);
+        if (!vigente) return; // ya se escribió otra cosa
+        const list = Array.isArray(res) ? res : (res?.data || (res && res.id ? [res] : []));
+        setSearchResults(list);
+        const shown = selectedStatus
+          ? list.filter((p: any) => String(p?.estado || p?.status || '').toLowerCase() === selectedStatus.toLowerCase())
+          : list;
+        const shownFinal = conCupon
+          ? shown.filter((p: any) => Boolean(p?.cupon_codigo))
+          : shown;
+        setPedidos(sortPedidosByDateDesc(shownFinal));
+        setTotalOrders(shownFinal.length);
+        setTotalPages(1);
+        setPaginacionDe(`${selectedStatus}|${conCupon}`);
       } catch (err) {
-        console.error('Error fetching pedidos:', err);
-        if (!(err instanceof Error && err.message.includes('Término de búsqueda'))) {
-          toast.error('Error al cargar los pedidos');
-        }
-        // En caso de error, mostrar lista vacía
+        if (!vigente) return;
+        console.error('Error buscando pedidos:', err);
+        toast.error('No se pudo buscar');
         setPedidos([]);
         setSearchResults([]);
         setTotalOrders(0);
       } finally {
-        setLoading(false);
+        if (vigente) setLoading(false);
       }
-    };
+    }, 300); // espera a que se deje de escribir
 
-    const debounceTimer = setTimeout(() => {
-      fetchPedidos();
-    }, 300); // Pequeño debounce para evitar múltiples búsquedas rápidas
+    return () => { vigente = false; clearTimeout(debounceTimer); };
+  }, [selectedStatus, searchTerm, conCupon]);
 
-    return () => clearTimeout(debounceTimer);
-  }, [page, limit, selectedStatus, searchTerm, conCupon]);
+  // Guardar la página de la pestaña actual
+  useEffect(() => {
+    paginasPorPestana.current[selectedStatus] = page;
+    try { sessionStorage.setItem(CLAVE_PAGINAS_PEDIDOS, JSON.stringify(paginasPorPestana.current)); } catch { /* sin almacenamiento */ }
+  }, [page, selectedStatus]);
+
+  // Cambiar de pestaña: la primera vez empieza en la página 1; si ya se visitó, vuelve a donde se dejó
+  const cambiarPestana = (estado: string) => {
+    paginasPorPestana.current[selectedStatus] = page;
+    setSelectedStatus(estado);
+    setPage(paginasPorPestana.current[estado] || 1);
+  };
+
+  // Si la página actual quedó más allá de la última (p. ej. porque ahora hay menos pedidos),
+  // ir a la última página que sí tiene pedidos en vez de mostrar la lista vacía
+  useEffect(() => {
+    if (paginacionDe !== `${selectedStatus}|${conCupon}`) return; // aún no llegan los datos de esta pestaña
+    if (!loading && totalPages >= 1 && page > totalPages) setPage(totalPages);
+  }, [loading, totalPages, page, paginacionDe, selectedStatus, conCupon]);
 
   // Filtrado local ya no es necesario porque filtramos en servidor
   const visiblePedidos = pedidos;
@@ -325,7 +460,8 @@ export default function Pedidos() {
     return 'secondary';
   };
 
-  const allStatuses = ['Pendiente', 'Enviado', 'Completado', 'Cancelado'];
+  // "Enviado" no se usa en la tienda (ningún botón lo marca); se quitó de las pestañas
+  const allStatuses = ['Pendiente', 'Completado', 'Cancelado'];
   const searchStats = useMemo(() => {
     const counts = { todos: 0, pendiente: 0, enviado: 0, completado: 0, cancelado: 0 };
     for (const p of searchResults) {
@@ -361,7 +497,7 @@ export default function Pedidos() {
     let polling: any = null;
     polling = setInterval(async () => {
       try {
-        const res = await getPedidosPaginated(page, limit, undefined);
+        const res = await getPedidosPaginated(page, limit, undefined, conCupon);
         const fresh = Array.isArray(res) ? res : (res?.data || []);
 
         if (Array.isArray(fresh)) {
@@ -370,6 +506,7 @@ export default function Pedidos() {
           if (res && typeof res === 'object' && !Array.isArray(res)) {
             setTotalPages(res.totalPages || 1);
             setTotalOrders(res.total || fresh.length);
+            setPaginacionDe(`|${conCupon}`);
           }
         }
 
@@ -382,7 +519,7 @@ export default function Pedidos() {
     return () => {
       if (polling) clearInterval(polling);
     };
-  }, [page, limit, selectedStatus, searchTerm]);
+  }, [page, limit, selectedStatus, searchTerm, conCupon]);
 
   const fmtCliente = (p: any) => p?.nombre_cliente || p?.cliente_nombre || p?.cliente?.nombre || 'Anónimo';
   const fmtFecha = (p: any) => {
@@ -403,6 +540,11 @@ export default function Pedidos() {
   // Etiqueta del cupón aplicado: "MIRRA10 · -$10.00"
   const fmtCupon = (p: any) => {
     const codigo = String(p?.cupon_codigo || '').trim();
+    const mayor = roundMoney(p?.descuento_mayor ?? 0);
+    if (!codigo && mayor > 0) {
+      const pct = Number(p?.descuento_mayor_porcentaje);
+      return `Mayor${Number.isFinite(pct) && pct > 0 ? ` ${pct}%` : ''} · -$${mayor.toFixed(2)}`;
+    }
     if (!codigo) return '';
     const descuento = roundMoney(p?.descuento_cupon ?? 0);
     if (descuento <= 0) return codigo;
@@ -595,6 +737,16 @@ export default function Pedidos() {
     }
   };
   const [selectedPedido, setSelectedPedido] = useState<any | null>(null);
+  const [codigoCuponAdmin, setCodigoCuponAdmin] = useState('');
+  const [aplicandoCuponAdmin, setAplicandoCuponAdmin] = useState(false);
+  const [quitandoCuponAdmin, setQuitandoCuponAdmin] = useState(false);
+  const [editandoEntrega, setEditandoEntrega] = useState(false);
+  // Al corregir la entrega se actualiza el detalle abierto y la fila de la lista
+  const entregaGuardada = (r: { tipo_entrega: string; datos_entrega: any }) => {
+    const id = selectedPedido?.id;
+    setSelectedPedido((prev: any) => (prev ? { ...prev, ...r } : prev));
+    setPedidos((list: any) => (Array.isArray(list) ? list.map((p: any) => (p.id === id ? { ...p, ...r } : p)) : list));
+  };
   const [isDetailOpen, setIsDetailOpen] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [completing, setCompleting] = useState(false);
@@ -621,9 +773,19 @@ export default function Pedidos() {
     setAjustesError(null);
   }, []);
 
+  // Vista previa de los ajustes sin guardar. El descuento del cupón también se resta,
+  // igual que hace el backend al calcular el total del pedido.
   const ajustesPreview = React.useMemo(() => {
     const base = Number(selectedPedido?.total_base ?? 0);
-    return computeAjustesSummary(base, ajustesDraft);
+    const summary = computeAjustesSummary(base, ajustesDraft);
+    const descuentoCupon = roundMoney(selectedPedido?.descuento_cupon ?? 0);
+    const descuentoMayor = roundMoney(selectedPedido?.descuento_mayor ?? 0);
+    return {
+      ...summary,
+      descuento_cupon: descuentoCupon,
+      descuento_mayor: descuentoMayor,
+      total_final: Math.max(0, roundMoney(summary.total_final - descuentoCupon - descuentoMayor)),
+    };
   }, [selectedPedido, ajustesDraft]);
 
   const handleAddAjuste = () => {
@@ -748,13 +910,119 @@ export default function Pedidos() {
   };
 
   const persistedTotals = React.useMemo(() => {
-    if (!selectedPedido) return { base: 0, descuentos: 0, recargos: 0, final: 0 };
+    if (!selectedPedido) return { base: 0, descuentos: 0, descuentosAjustes: 0, recargos: 0, final: 0 };
     const base = roundMoney(selectedPedido?.total_base ?? selectedPedido?.total ?? 0);
     const descuentos = roundMoney(selectedPedido?.total_descuentos ?? 0);
+    // total_descuentos del backend incluye el cupón y el descuento al mayor; esos ya tienen su propia línea
+    const descuentosAjustes = Math.max(0, roundMoney(
+      descuentos - roundMoney(selectedPedido?.descuento_cupon ?? 0) - roundMoney(selectedPedido?.descuento_mayor ?? 0),
+    ));
     const recargos = roundMoney(selectedPedido?.total_recargos ?? 0);
     const final = roundMoney(selectedPedido?.total_final ?? selectedPedido?.total ?? base);
-    return { base, descuentos, recargos, final };
+    return { base, descuentos, descuentosAjustes, recargos, final };
   }, [selectedPedido]);
+
+  const copiarPedidoParaWhatsApp = async () => {
+    if (!selectedPedido) return;
+    if (ajustesDirty) {
+      toast.error('Guarda los descuentos o recargos antes de copiar el pedido');
+      return;
+    }
+
+    const customerName = String(selectedPedido.nombre_cliente || selectedPedido.cliente_nombre || 'cliente')
+      .trim()
+      .split(/\s+/)[0];
+    const products = Array.isArray(selectedPedido.productos) ? selectedPedido.productos : [];
+    if (products.length === 0) {
+      toast.error('Este pedido no tiene productos para copiar');
+      return;
+    }
+
+    // Agrupados por Set toda ocasión si el pedido trae sets (igual que el WhatsApp del cliente)
+    const productLines = lineasConSets(products, (product: any) => product.set_etiqueta, (product: any) => {
+      const name = String(
+        product.producto_nombre
+        || product.nombre_producto
+        || product.producto?.nombre
+        || product.producto?.name
+        || product.nombre
+        || product.name
+        || 'Producto',
+      ).trim();
+      const quantity = Number(product.cantidad);
+      return `• ${name}${Number.isFinite(quantity) && quantity > 1 ? ` × ${quantity}` : ''}`;
+    });
+    const exchangeRate = fmtTasa(selectedPedido);
+    // Montos en $ y, si el pedido tiene tasa, también en Bs: "$29,10 (Bs 247,35)"
+    // (mismo formato que el mensaje de WhatsApp que envía el cliente desde la web)
+    const formatNumber = (amount: number) => roundMoney(amount).toLocaleString('es-VE', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+    const money = (amount: number) => (exchangeRate
+      ? `$${formatNumber(amount)} (Bs ${formatNumber(amount * exchangeRate)})`
+      : `$${formatNumber(amount)}`);
+    const breakdown: string[] = [];
+    const savedAdjustments = Array.isArray(selectedPedido.ajustes)
+      ? selectedPedido.ajustes.map(adaptAjusteFromApi)
+      : [];
+    const appliedAdjustments = computeAjustesSummary(persistedTotals.base, savedAdjustments).ajustes;
+
+    if (persistedTotals.base > 0) {
+      breakdown.push(`Subtotal: ${money(persistedTotals.base)}`);
+    }
+
+    const couponDiscount = roundMoney(selectedPedido.descuento_cupon ?? 0);
+    if (couponDiscount > 0) {
+      const couponCode = String(selectedPedido.cupon_codigo || '').trim();
+      const couponPercent = fmtCuponPct(selectedPedido);
+      breakdown.push(`🎟️ Cupón${couponCode ? ` ${couponCode}` : ''}${couponPercent ? ` (${couponPercent})` : ''}: - ${money(couponDiscount)}`);
+    }
+
+    const wholesaleDiscount = roundMoney(selectedPedido.descuento_mayor ?? 0);
+    if (wholesaleDiscount > 0) {
+      const pct = Number(selectedPedido.descuento_mayor_porcentaje);
+      breakdown.push(`🎁 Descuento al mayor${Number.isFinite(pct) && pct > 0 ? ` (${pct}%)` : ''}: - ${money(wholesaleDiscount)}`);
+    }
+
+    for (const adjustment of appliedAdjustments) {
+      const amount = adjustment.modo === 'porcentaje'
+        ? roundMoney(persistedTotals.base * (adjustment.valor / 100))
+        : roundMoney(adjustment.valor);
+      const isDiscount = adjustment.tipo === 'descuento';
+      const valueLabel = adjustment.modo === 'porcentaje' ? ` ${adjustment.valor}%` : '';
+      const reason = adjustment.motivo ? ` (${adjustment.motivo})` : '';
+      breakdown.push(
+        `${isDiscount ? '➖ Descuento' : '➕ Recargo'}${valueLabel}${reason}: ${isDiscount ? '-' : '+'} ${money(amount)}`,
+      );
+    }
+
+    const deliveryLines = buildDeliveryLines(selectedPedido);
+    const message = [
+      `¡Hola, ${customerName}! 👋✨`,
+      'Recibimos tu pedido y queremos confirmarlo contigo.',
+      '',
+      `🧾 *Pedido #${selectedPedido.id}*`,
+      '',
+      '🛍️ *Productos*',
+      ...productLines,
+      '',
+      '💰 *Resumen*',
+      ...breakdown,
+      `*Total a pagar: ${money(persistedTotals.final)}*`,
+      ...(deliveryLines.length > 0 ? ['', ...deliveryLines] : []),
+      '',
+      'Por favor, confírmanos si todo está correcto ✅',
+    ].join('\n');
+
+    try {
+      await navigator.clipboard.writeText(message);
+      toast.success('Pedido copiado para enviar por WhatsApp');
+    } catch (error) {
+      console.error('No se pudo copiar el pedido al portapapeles:', error);
+      toast.error('No se pudo copiar el pedido. Revisa los permisos del navegador.');
+    }
+  };
 
   // Datos del cupón aplicado al pedido abierto
   const cuponDetalle = React.useMemo(() => {
@@ -770,6 +1038,37 @@ export default function Pedidos() {
       descripcion: selectedPedido?.cupon_descripcion || null,
     };
   }, [selectedPedido]);
+
+  // Descuento al mayor del pedido abierto
+  // (quitado = se le quitó en el panel, por ejemplo porque paga con Cashea)
+  const mayorDetalle = React.useMemo(() => {
+    if (!selectedPedido) return null;
+    const descuento = roundMoney(selectedPedido?.descuento_mayor ?? 0);
+    const quitado = Boolean(selectedPedido?.descuento_mayor_quitado);
+    if (descuento <= 0 && !quitado) return null;
+    const pct = Number(selectedPedido?.descuento_mayor_porcentaje);
+    return { descuento, quitado, pct: Number.isFinite(pct) && pct > 0 ? `${pct}%` : null };
+  }, [selectedPedido]);
+
+  const [cambiandoMayor, setCambiandoMayor] = useState(false);
+  const cambiarDescuentoMayor = async (aplicar: boolean) => {
+    if (!selectedPedido || cambiandoMayor) return;
+    if (!aplicar && !window.confirm('¿Quitar el descuento al mayor de este pedido? El total sube al precio normal.')) return;
+    setCambiandoMayor(true);
+    try {
+      const id = Number(selectedPedido.id);
+      await setDescuentoMayorPedido(id, aplicar);
+      toast.success(aplicar ? 'Descuento al mayor aplicado de nuevo' : 'Descuento al mayor quitado');
+      // Total nuevo en el listado y detalle recargado completo (pagos y estado "Pagado" según el total nuevo)
+      const fresh = await getPedidoVenta(id);
+      setPedidos((list) => (Array.isArray(list) ? list.map((p: any) => (p.id === id ? { ...p, ...fresh } : p)) : list));
+      await openDetalle(id);
+    } catch (error) {
+      toast.error(parseApiError(error) || 'No se pudo cambiar el descuento al mayor');
+    } finally {
+      setCambiandoMayor(false);
+    }
+  };
 
   const tasaActual = fmtTasa(selectedPedido);
   const tasaSimbolo = selectedPedido?.tasa_simbolo || (selectedPedido?.tasa && selectedPedido.tasa.simbolo) || 'Bs';
@@ -792,6 +1091,8 @@ export default function Pedidos() {
   // Estados para eliminar línea de pedido
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [deleteLine, setDeleteLine] = useState<any | null>(null);
+  // Unidades a quitar de la línea (solo se pregunta si la línea tiene más de 1 unidad)
+  const [deleteUnits, setDeleteUnits] = useState('1');
   const [deleteSubmitting, setDeleteSubmitting] = useState(false);
   // Estados para agregar producto al pedido
   const [addModalOpen, setAddModalOpen] = useState(false);
@@ -1114,18 +1415,30 @@ export default function Pedidos() {
     })();
   }, []);
 
+  // Perfumes para "Agregar producto": con los ocultos de la tienda y sin agotados (lista del panel).
+  // Si esa lista falla (p. ej. el servidor aún no la tiene), se usa el catálogo de la tienda sin agotados.
+  const productosParaAgregar = async (q?: string, limit = 1000) => {
+    try {
+      return await getProductosParaPedido({ q, limit });
+    } catch (errPanel) {
+      console.debug('getProductosParaPedido falló, usando el catálogo de la tienda:', errPanel);
+      const res: any = await getCatalogoPaginated({ q, includeOutOfStock: true, limit });
+      const list = Array.isArray(res) ? res : (res?.items || res?.data || []);
+      return (list || [])
+        .filter((p: any) => !p.agotado)
+        .map((p: any) => ({ ...p, formulas: Array.isArray(p.formulas) ? p.formulas.filter((f: any) => !f.agotada) : p.formulas }));
+    }
+  };
+
   // Cargar lista de productos para agregar (cuando se abre el modal)
-  // Preferir el catálogo público (rápido, sin token). Hacemos fallback a /productos protegido.
   const loadProductosOptions = async (force = false) => {
     try {
       if (!force && Array.isArray(productosOptions) && productosOptions.length > 0) return;
       try {
-        const res: any = await getCatalogoPaginated({ includeOutOfStock: true, limit: 1000 });
-        const list = Array.isArray(res) ? res : (res?.items || res?.data || []);
-        setProductosOptions(list || []);
+        setProductosOptions(await productosParaAgregar());
         return;
       } catch (errCat) {
-        console.debug('getCatalogoPaginated falló, intentando fallback a /productos:', errCat);
+        console.debug('La lista de productos para agregar falló, intentando fallback a /productos:', errCat);
       }
 
       const res = await getProductos();
@@ -1150,8 +1463,7 @@ export default function Pedidos() {
       }
       setProductSearchLoading(true);
       try {
-        const res: any = await getCatalogoPaginated({ q: term, includeOutOfStock: true, limit: 50 });
-        const list = Array.isArray(res) ? res : (res?.items || res?.data || []);
+        const list = await productosParaAgregar(term, 50);
         if (!mounted) return;
         setProductosOptions(list || []);
         setShowProductDropdown(true);
@@ -1197,6 +1509,7 @@ export default function Pedidos() {
 
   const openDetalle = async (id: number) => {
     try {
+      setCodigoCuponAdmin('');
       setDetailLoading(true);
       const detalle = await getPedidoVenta(id);
       // Intentar obtener pagos específicos del pedido (si el backend expone /pedidos-venta/:id/pagos)
@@ -1382,6 +1695,73 @@ export default function Pedidos() {
     setAjustesDraft([]);
     setAjustesDirty(false);
     setAjustesError(null);
+    setCodigoCuponAdmin('');
+  };
+
+  const handleAplicarCuponAdmin = async () => {
+    if (!selectedPedido?.id || aplicandoCuponAdmin) return;
+    const codigo = codigoCuponAdmin.trim().toUpperCase();
+    if (!codigo) {
+      toast.error('Escribe el código promocional');
+      return;
+    }
+    setAplicandoCuponAdmin(true);
+    try {
+      const pedidoId = Number(selectedPedido.id);
+      const result: any = await applyCouponToPedido(pedidoId, codigo);
+      setPedidos((list: any) => Array.isArray(list) ? list.map((pedido: any) => pedido.id === pedidoId ? {
+        ...pedido,
+        cupon_codigo: result.cupon_codigo,
+        descuento_cupon: result.descuento_cupon,
+        descuento_mayor: 0,
+        descuento_mayor_porcentaje: 0,
+        total_base: result.total_base,
+        total_descuentos: result.total_descuentos,
+        total_recargos: result.total_recargos,
+        total_final: result.total_final,
+        total: result.total_final,
+      } : pedido) : list);
+      setCodigoCuponAdmin('');
+      toast.success(`Cupón ${result.cupon_codigo} aplicado`);
+      await openDetalle(pedidoId);
+    } catch (err: any) {
+      const message = parseApiError(err) || err?.message || 'No se pudo aplicar el cupón';
+      toast.error(message);
+    } finally {
+      setAplicandoCuponAdmin(false);
+    }
+  };
+
+  const handleQuitarCuponAdmin = async () => {
+    if (!selectedPedido?.id || quitandoCuponAdmin) return;
+    const codigo = String(selectedPedido.cupon_codigo || '').trim();
+    if (!window.confirm(`¿Quitar el cupón ${codigo} de este pedido? Se liberará un uso y se recalculará el descuento al mayor.`)) return;
+    setQuitandoCuponAdmin(true);
+    try {
+      const pedidoId = Number(selectedPedido.id);
+      const result: any = await removeCouponFromPedido(pedidoId);
+      setPedidos((list: any) => Array.isArray(list) ? list.map((pedido: any) => pedido.id === pedidoId ? {
+        ...pedido,
+        cupon_id: null,
+        cupon_codigo: null,
+        descuento_cupon: 0,
+        descuento_mayor: result.descuento_mayor,
+        descuento_mayor_porcentaje: result.descuento_mayor_porcentaje,
+        descuento_mayor_quitado: false,
+        total_base: result.total_base,
+        total_descuentos: result.total_descuentos,
+        total_recargos: result.total_recargos,
+        total_final: result.total_final,
+        total: result.total_final,
+      } : pedido) : list);
+      toast.success('Cupón quitado y uso liberado');
+      await openDetalle(pedidoId);
+    } catch (err: any) {
+      const message = parseApiError(err) || err?.message || 'No se pudo quitar el cupón';
+      toast.error(message);
+    } finally {
+      setQuitandoCuponAdmin(false);
+    }
   };
 
   async function handleCompletarPedido() {
@@ -1413,7 +1793,9 @@ export default function Pedidos() {
         for (const o of ordList) {
           const oid = Number(o?.orden?.id ?? o?.id ?? o?.orden_id ?? null);
           const estado = String(o?.orden?.estado ?? o?.estado ?? '').toLowerCase();
-          if (Number.isFinite(oid) && oid > 0 && estado !== 'completado' && estado !== 'finalizado' && estado !== 'terminado') {
+          // Las órdenes se guardan como "Completada": ya terminadas no se vuelven a completar
+          const yaTerminada = ['completado', 'completada', 'finalizado', 'finalizada', 'terminado', 'terminada'].includes(estado);
+          if (Number.isFinite(oid) && oid > 0 && !yaTerminada) {
             try {
               // Determinar almacen_venta_id: preferir el que trae la orden, luego el pedido, luego intentar resolver uno
               let almacenId: number | null = null;
@@ -1447,6 +1829,8 @@ export default function Pedidos() {
             } catch (errOrd) {
               console.error('Error completando orden de producción', oid, errOrd);
               const message = parseApiError(errOrd) || `No se pudo completar la orden de producción ${oid}`;
+              // Si ya estaba completada (por ejemplo desde Producción), no es un error: seguir con el pedido
+              if (/ya est[aá] completada/i.test(message)) continue;
               toast.error(message);
               // Si no podemos completar una orden, refrescar detalle y abortar completar pedido
               if (selectedPedido?.id) await openDetalle(selectedPedido.id);
@@ -1564,7 +1948,7 @@ export default function Pedidos() {
       const ordListFinal = Array.isArray(ordRespFinal) ? ordRespFinal : (ordRespFinal?.data || []);
       const pendingAfter = (ordListFinal || []).filter((o: any) => {
         const estado = String(o?.orden?.estado ?? o?.estado ?? '').toLowerCase();
-        return !(estado === 'completado' || estado === 'finalizado' || estado === 'terminado');
+        return !['completado', 'completada', 'finalizado', 'finalizada', 'terminado', 'terminada'].includes(estado);
       });
       // Comentado: originalmente abortábamos la finalización aquí si quedaban órdenes pendientes.
       // El usuario pidió permitir completar el pedido aunque queden órdenes pendientes, así que
@@ -1658,8 +2042,42 @@ export default function Pedidos() {
     }
   }
 
-  async function handleDeleteLineConfirmed() {
+  // Activar de nuevo un pedido cancelado: vuelve a Pendiente (el servidor deshace lo que hizo cancelar)
+  async function handleActivarPedido() {
+    if (!selectedPedido?.id) return;
+    const ok = window.confirm('¿Seguro que deseas ACTIVAR de nuevo este pedido? Volverá a quedar Pendiente.');
+    if (!ok) return;
+    setCanceling(true);
+    try {
+      const resp: any = await reactivarPedidoVenta(selectedPedido.id);
+      toast.success('Pedido activado: ahora está Pendiente');
+      (resp?.avisos || []).forEach((a: string) => toast.warning(a));
+      setPedidos((list) => list.map((p) => (p.id === selectedPedido.id ? { ...p, estado: 'Pendiente' } : p)));
+      // Recargar el pedido: puede cambiar la tasa y el cupón
+      await openDetalle(selectedPedido.id);
+    } catch (err) {
+      console.error('Error activando pedido', err);
+      if (err instanceof Error && /401/.test(err.message)) {
+        toast.error('No autorizado. Por favor inicia sesión.');
+        navigate('/login', { replace: true });
+      } else {
+        toast.error(parseApiError(err) || 'No se pudo activar el pedido');
+      }
+    } finally {
+      setCanceling(false);
+    }
+  }
+
+  // units: cuántas unidades quitar; 'all' (o todas las de la línea) elimina la línea completa
+  async function handleDeleteLineConfirmed(units: number | 'all' = 'all') {
     if (!selectedPedido?.id || !deleteLine?.id) return;
+    const lineQuantity = Number(deleteLine?.cantidad) || 1;
+    const unitsToRemove = units === 'all' ? lineQuantity : units;
+    if (!Number.isInteger(unitsToRemove) || unitsToRemove < 1 || unitsToRemove > lineQuantity) {
+      toast.error(`Indica cuántas unidades quitar (entre 1 y ${lineQuantity})`);
+      return;
+    }
+    const removesWholeLine = unitsToRemove >= lineQuantity;
     // Guard client-side: should not happen if button was disabled
     const hasOrder = Boolean(deleteLine?.orden_produccion_id ?? deleteLine?.orden_id ?? deleteLine?.ordenes_produccion_id ?? deleteLine?.produccion_id ?? deleteLine?.produccionId);
     const createdFlag = (deleteLine?.produccion_creada === true);
@@ -1668,17 +2086,15 @@ export default function Pedidos() {
       setDeleteModalOpen(false);
       return;
     }
-    const ok = window.confirm('¿Eliminar línea? Esta acción no se puede deshacer.');
-    if (!ok) return;
     setDeleteSubmitting(true);
     try {
-      const endpoint = `/pedidos-venta/${selectedPedido.id}/lineas/${deleteLine.id}`;
+      const endpoint = `/pedidos-venta/${selectedPedido.id}/lineas/${deleteLine.id}${removesWholeLine ? '' : `?cantidad=${unitsToRemove}`}`;
       const resp = await apiFetch(endpoint, { method: 'DELETE' });
       // El backend devuelve el pedido actualizado en caso de éxito
       if (resp) {
         try {
           // si resp parece ser el pedido actualizado
-          const updated = resp;
+          const updated = { ...resp, cliente_historial: resp.cliente_historial ?? selectedPedido.cliente_historial };
           setSelectedPedido(updated);
           // actualizar listado de pedidos también
           setPedidos((list) => (Array.isArray(list) ? list.map((p: any) => (p.id === updated.id ? updated : p)) : list));
@@ -1689,7 +2105,7 @@ export default function Pedidos() {
       } else {
         await openDetalle(selectedPedido.id);
       }
-      toast.success('Línea eliminada');
+      toast.success(removesWholeLine ? 'Línea eliminada' : `${unitsToRemove} ${unitsToRemove === 1 ? 'unidad quitada' : 'unidades quitadas'}`);
       setDeleteModalOpen(false);
       setDeleteLine(null);
     } catch (err: any) {
@@ -1721,53 +2137,58 @@ export default function Pedidos() {
 
   return (
     <Layout>
-      <div className="space-y-6 p-4">
-        <div className="flex flex-col md:flex-row justify-between gap-4 items-start md:items-center">
-          <div>
-            <h1 className="text-2xl font-bold">Pedidos</h1>
-            <p className="text-sm text-muted-foreground">Listado de pedidos recibidos</p>
-          </div>
-          <form onSubmit={handleSearch} className="relative w-full md:w-96">
-            <div className="relative">
-              <input
-                type="text"
-                placeholder="Buscar por nombre, cédula o teléfono..."
-                className="w-full pl-4 pr-10 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-rose-500 focus:border-transparent"
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-              />
-              <button
-                type="submit"
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
-                disabled={isSearching}
-              >
-                {isSearching ? 'Buscando...' : '🔍'}
-              </button>
+      <div className="space-y-5 p-4 lg:p-6">
+        <div className="relative">
+          <div className="relative flex flex-col md:flex-row justify-between gap-4 items-start md:items-center">
+            <div>
+              <p className="mb-1 text-[10.5px] font-semibold uppercase tracking-[0.2em] text-[#a8874a]">Gestión de ventas</p>
+              <h1 className="font-bell-mt text-[30px] font-normal leading-tight text-foreground">Pedidos</h1>
+              <p className="mt-1 text-sm text-muted-foreground">Consulta y administra los pedidos recibidos</p>
             </div>
-          </form>
+            <form onSubmit={handleSearch} className="relative w-full md:w-96">
+              <div className="relative">
+                <Search className="absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
+                <input
+                  type="text"
+                  placeholder="Buscar por nombre, cédula o teléfono..."
+                  className="w-full rounded-xl border border-input bg-card py-2.5 pl-10 pr-11 text-sm outline-none transition placeholder:text-muted-foreground focus:border-foreground"
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  aria-label="Buscar pedidos"
+                  disabled={isSearching}
+                  className="absolute right-2 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-foreground transition hover:bg-muted disabled:opacity-50"
+                >
+                  {isSearching ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
 
         {/* Filtros rápidos por estado — scroll horizontal en móvil */}
         <div className="overflow-x-auto -mx-4 px-4 sm:mx-0 sm:px-0 pb-1">
-          <div className="flex gap-0.5 bg-card border border-border rounded-[10px] p-[3px] w-fit min-w-max">
+          <div className="flex gap-2 w-fit min-w-max">
             <button
-              className={`flex items-center gap-1.5 px-3 py-[5px] rounded-[7px] text-sm transition-colors duration-150 min-h-[36px] ${selectedStatus === '' ? 'bg-foreground text-background font-medium' : 'text-muted-foreground hover:text-foreground'}`}
-              onClick={() => setSelectedStatus('')}
+              className={`flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-[13px] transition-colors duration-150 min-h-[36px] ${selectedStatus === '' ? 'border-foreground bg-foreground text-white font-medium' : 'border-input bg-card text-foreground hover:border-foreground/40'}`}
+              onClick={() => cambiarPestana('')}
             >
               Todos <span className="text-xs opacity-60">{chipStats.todos}</span>
             </button>
             {allStatuses.map((s) => (
               <button
                 key={s}
-                className={`flex items-center gap-1.5 px-3 py-[5px] rounded-[7px] text-sm transition-colors duration-150 min-h-[36px] ${selectedStatus === s ? 'bg-foreground text-background font-medium' : 'text-muted-foreground hover:text-foreground'}`}
-                onClick={() => setSelectedStatus(selectedStatus === s ? '' : s)}
+                className={`flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-[13px] transition-colors duration-150 min-h-[36px] ${selectedStatus === s ? 'border-foreground bg-foreground text-white font-medium' : 'border-input bg-card text-foreground hover:border-foreground/40'}`}
+                onClick={() => cambiarPestana(selectedStatus === s ? '' : s)}
               >
                 <span className={`inline-block w-1.5 h-1.5 rounded-full flex-shrink-0 ${statusDotClass(s)}`} />
                 {s} <span className="text-xs opacity-60">{countFor(s)}</span>
               </button>
             ))}
             <button
-              className={`flex items-center gap-1.5 px-3 py-[5px] rounded-[7px] text-sm transition-colors duration-150 min-h-[36px] ${conCupon ? 'bg-foreground text-background font-medium' : 'text-muted-foreground hover:text-foreground'}`}
+              className={`flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-[13px] transition-colors duration-150 min-h-[36px] ${conCupon ? 'border-foreground bg-foreground text-white font-medium' : 'border-input bg-card text-foreground hover:border-foreground/40'}`}
               onClick={() => { setConCupon((prev) => !prev); setPage(1); }}
               title="Mostrar solo pedidos con cupón aplicado"
             >
@@ -1777,37 +2198,9 @@ export default function Pedidos() {
           </div>
         </div>
 
-        {/* Resumen de descuentos aplicados por cupón */}
-        {cuponesTotales.pedidos > 0 && (
-          <div className="rounded-[10px] border border-border bg-card px-4 py-3">
-            <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
-              <div>
-                <p className="text-[11px] uppercase tracking-wider text-muted-foreground">Descuentos por cupón</p>
-                <p className="text-lg font-semibold tabular-nums">
-                  ${roundMoney(cuponesTotales.descuento).toFixed(2)}
-                  <span className="text-xs font-normal text-muted-foreground ml-1.5">
-                    en {cuponesTotales.pedidos} {cuponesTotales.pedidos === 1 ? 'pedido' : 'pedidos'}
-                  </span>
-                </p>
-              </div>
-              {cuponesResumen.map((c: any) => (
-                <div key={`${c.cupon_id ?? 's/c'}-${c.codigo}`} className="text-xs">
-                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 font-medium text-amber-800">
-                    <TicketPercent className="w-3 h-3" />
-                    {c.codigo}
-                    {c.descuento_porcentaje != null && ` · ${c.descuento_porcentaje}%`}
-                  </span>
-                  <span className="ml-1.5 text-muted-foreground tabular-nums">
-                    {c.pedidos} {c.pedidos === 1 ? 'pedido' : 'pedidos'} · -${roundMoney(c.descuento_total).toFixed(2)}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
+        {/* La barra "Descuentos por cupón" se quitó (pedido del dueño 2026-11-22): está en Marketing → Cupones y en Cómo vamos */}
         {loading ? (
-          <TableSkeleton columns={8} rows={10} />
+          <TableSkeleton columns={9} rows={10} />
         ) : (
           <>
             {/* ── Móvil: tarjetas ── */}
@@ -1837,7 +2230,10 @@ export default function Pedidos() {
                             <span className="inline-flex items-center px-1.5 py-[2px] rounded-full text-[10px] font-medium bg-red-50 text-red-600 border border-red-200">Sin pago</span>
                           )
                         )}
-                        <span className="text-xs text-muted-foreground">{fmtProductosCount(p)} prod.</span>
+                        <EntregaBadge pedido={p} />
+                        {Array.isArray(p.productos) && p.productos.length > 0
+                          ? <ResumenTamanos lineas={p.productos} />
+                          : <span className="text-xs text-muted-foreground">{fmtProductosCount(p)} prod.</span>}
                         {fmtCupon(p) && (
                           <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-[2px] text-[10.5px] font-medium text-amber-800">
                             <TicketPercent className="w-3 h-3" />
@@ -1864,17 +2260,18 @@ export default function Pedidos() {
             </div>
 
             {/* ── Desktop: tabla ── */}
-            <Card className="hidden sm:block overflow-hidden">
+            <Card className="hidden sm:block overflow-hidden rounded-2xl border-gray-200 shadow-sm">
               <CardContent className="p-0">
                 <Table>
                   <TableHeader>
-                    <TableRow className="hover:bg-transparent border-b border-border">
-                      <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground py-3 pl-6 w-16">ID</TableHead>
+                    <TableRow className="hover:bg-transparent border-b border-gray-100 bg-gray-50/70">
+                      <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground py-3 pl-6 tabletv:pl-3 w-16">ID</TableHead>
                       <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground py-3">Cliente</TableHead>
                       <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground py-3">Fecha</TableHead>
                       <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground py-3">Estado</TableHead>
-                      <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground py-3 text-right">Prods.</TableHead>
-                      <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground py-3 text-right">Tasa</TableHead>
+                      <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground py-3">Entrega</TableHead>
+                      <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground py-3">Perfumes</TableHead>
+                      <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground py-3 text-right tabletv:hidden">Tasa</TableHead>
                       <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground py-3 text-right">Total</TableHead>
                       <TableHead className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground py-3 text-center w-12"></TableHead>
                     </TableRow>
@@ -1884,8 +2281,8 @@ export default function Pedidos() {
                       const totalParts = fmtTotalParts(p);
                       const estado = fmtEstado(p);
                       return (
-                        <TableRow key={p.id || JSON.stringify(p)} className={getRowClasses(p)}>
-                          <TableCell className="text-xs tabular-nums text-muted-foreground pl-6">#{p.id ?? '-'}</TableCell>
+                        <TableRow key={p.id || JSON.stringify(p)} className={`${getRowClasses(p)} transition-colors hover:bg-muted/60`}>
+                          <TableCell className="text-xs tabular-nums text-muted-foreground pl-6 tabletv:pl-3">#{p.id ?? '-'}</TableCell>
                           <TableCell className="font-medium text-sm">{fmtCliente(p)}</TableCell>
                           <TableCell className="text-xs text-muted-foreground tabular-nums">{fmtFecha(p)}</TableCell>
                           <TableCell>
@@ -1903,8 +2300,13 @@ export default function Pedidos() {
                               )}
                             </div>
                           </TableCell>
-                          <TableCell className="text-sm tabular-nums text-right">{fmtProductosCount(p)}</TableCell>
-                          <TableCell className="text-xs tabular-nums text-muted-foreground text-right">{fmtTasa(p) ? fmtTasa(p)!.toFixed(2) : '—'}</TableCell>
+                          <TableCell>{entregaInfo(p) ? <EntregaBadge pedido={p} /> : <span className="text-xs text-muted-foreground">—</span>}</TableCell>
+                          <TableCell className="max-w-[220px]">
+                            {Array.isArray(p.productos) && p.productos.length > 0
+                              ? <ResumenTamanos lineas={p.productos} />
+                              : <span className="text-sm tabular-nums">{fmtProductosCount(p)}</span>}
+                          </TableCell>
+                          <TableCell className="text-xs tabular-nums text-muted-foreground text-right tabletv:hidden">{fmtTasa(p) ? fmtTasa(p)!.toFixed(2) : '—'}</TableCell>
                           <TableCell className="text-right">
                             <div className="text-sm font-medium tabular-nums">{totalParts.usd}</div>
                             {totalParts.bs && <div className="text-[11px] text-muted-foreground tabular-nums mt-0.5">{totalParts.bs}</div>}
@@ -1993,31 +2395,100 @@ export default function Pedidos() {
 
         {/* Detalle del pedido en modal */}
         <Dialog open={isDetailOpen} onOpenChange={setIsDetailOpen}>
-          <DialogContent className="max-w-6xl h-[100dvh] sm:h-[90vh] w-full sm:w-auto flex flex-col p-0 gap-0 bg-white shadow-2xl overflow-hidden rounded-none sm:rounded-xl transition-all duration-200">
-            <DialogHeader className="p-5 border-b shrink-0 bg-white z-10 space-y-2">
-              <DialogTitle className="text-xl font-bold flex items-center gap-2">
+          {/* En teléfonos (menos de 640 px) todo el detalle se desliza junto y solo los botones quedan fijos abajo;
+              antes los datos de arriba y los botones tapaban los productos. Desde sm (PC) queda como siempre.
+              Tablet (tablet:): igual que el teléfono; con datos y botones fijos a los productos les quedaba muy poco espacio.
+              PC grande (desde 1280 px): la ventana usa casi todo el ancho, hasta 1440 px (pedido del dueño). */}
+          <DialogContent className={`max-w-6xl xl:max-w-[1440px] h-[100dvh] ${showPaymentInline ? 'sm:h-auto sm:max-h-[90vh] xl:max-h-[94vh] tablet:h-auto tablet:max-h-[96dvh]' : 'sm:h-[90vh] xl:h-[94vh] tablet:h-[96dvh]'} w-full sm:w-auto xl:w-[calc(100vw-64px)] tabletv:w-[calc(100vw-24px)] flex flex-col p-0 gap-0 bg-[#fcfbfa] shadow-2xl overflow-y-auto overscroll-contain sm:overflow-hidden tablet:overflow-y-auto rounded-none sm:rounded-2xl transition-all duration-200`}>
+            <DialogHeader className="p-5 text-left tableth:px-5 tableth:py-3 border-b border-border shrink-0 bg-card z-10 space-y-2 tableth:space-y-1.5">
+              <DialogTitle className="font-bell-mt text-[26px] font-normal tracking-normal text-foreground flex items-center gap-2.5">
                 <span>Pedido #{selectedPedido?.id ?? ''}</span>
                 {selectedPedido && (
-                  <Badge variant={estadoColor(selectedPedido.estado) as any} className="text-xs px-2 py-0.5 pointer-events-none">
+                  <span className={`inline-flex items-center gap-1 rounded-full px-2 py-[3px] font-sans text-[11.5px] font-medium pointer-events-none ${statusBadgeClass(String(selectedPedido.estado || ''))}`}>
+                    <span className={`inline-block h-[5px] w-[5px] rounded-full ${statusDotClass(String(selectedPedido.estado || ''))}`} />
                     {selectedPedido.estado}
-                  </Badge>
+                  </span>
                 )}
               </DialogTitle>
               <DialogDescription className="text-sm text-gray-500 mt-1">
                 {selectedPedido ? (
-                  <div className="flex flex-wrap gap-x-4 gap-y-1 items-center">
-                    <span className="flex items-center gap-1"><User className="w-3.5 h-3.5" /> {selectedPedido.nombre_cliente || selectedPedido.cliente_nombre || 'Anónimo'}</span>
-                    <span className="hidden sm:inline text-gray-300">|</span>
-                    <span className="flex items-center gap-1"><FileText className="w-3.5 h-3.5" /> {selectedPedido.cedula || selectedPedido.cliente_cedula || '-'}</span>
-                    <span className="hidden sm:inline text-gray-300">|</span>
-                    <span className="flex items-center gap-1"><Phone className="w-3.5 h-3.5" /> {selectedPedido.telefono || selectedPedido.cliente_telefono || '-'}</span>
-                    <span className="hidden sm:inline text-gray-300">|</span>
-                    <span>Tasa: {(fmtTasa(selectedPedido) || 0).toFixed(4)}</span>
+                  <div className="flex flex-wrap gap-2 items-center text-gray-600">
+                    <span className="flex flex-wrap items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-1">
+                      <span className="flex items-center gap-1"><User className="w-3.5 h-3.5 text-muted-foreground" /> {selectedPedido.nombre_cliente || selectedPedido.cliente_nombre || 'Anónimo'}</span>
+                      <ClienteHistorialBadge historial={selectedPedido.cliente_historial} />
+                    </span>
+                    <span className="inline-flex items-center gap-1 rounded-full border border-border bg-card px-2.5 py-1"><FileText className="w-3.5 h-3.5 text-gray-400" /> {selectedPedido.cedula || selectedPedido.cliente_cedula || '-'}</span>
+                    <span className="inline-flex items-center gap-1 rounded-full border border-border bg-card px-2.5 py-1"><Phone className="w-3.5 h-3.5 text-gray-400" /> {selectedPedido.telefono || selectedPedido.cliente_telefono || '-'}</span>
+                    <span className="rounded-full border border-border bg-card px-2.5 py-1">Tasa: {(fmtTasa(selectedPedido) || 0).toFixed(4)}</span>
                   </div>
                 ) : (
                   <span>Cargando...</span>
                 )}
               </DialogDescription>
+              <div className={`grid grid-cols-1 items-start gap-2 ${selectedPedido?.tipo_entrega ? 'lg:grid-cols-[minmax(0,1fr)_400px]' : ''}`}>
+              {selectedPedido && !selectedPedido.tipo_entrega && (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border-2 border-dashed px-3 py-2 text-sm text-muted-foreground">
+                  <span>Este pedido no tiene método de entrega.</span>
+                  <Button size="sm" variant="outline" className="ml-auto h-8 bg-white" onClick={() => setEditandoEntrega(true)}>
+                    <Pencil className="mr-1.5 h-3.5 w-3.5" /> Agregar entrega
+                  </Button>
+                </div>
+              )}
+              {selectedPedido?.tipo_entrega && (
+                <div className={`w-full max-w-full rounded-xl border px-3 py-2 text-xs ${entregaInfo(selectedPedido)?.cajaClase ?? ''}`}>
+                  <div className="mb-1 flex items-center gap-2">
+                    <span className="hidden whitespace-nowrap text-[9px] font-bold uppercase tracking-wider text-muted-foreground [@media(min-width:421px)]:inline">Método de entrega</span>
+                    <EntregaBadge pedido={selectedPedido} className="text-xs" />
+                    <button type="button" className="ml-auto inline-flex shrink-0 items-center gap-1 text-[12px] font-semibold text-foreground underline decoration-[#a8874a] underline-offset-[3px] outline-none focus-visible:decoration-2" onClick={() => setEditandoEntrega(true)}>
+                      <Pencil className="h-3 w-3" /> Editar
+                    </button>
+                  </div>
+                  {(() => {
+                    const details = selectedPedido.datos_entrega || {};
+                    const type = String(selectedPedido.tipo_entrega);
+                    const locationLink = details.ubicacion_link
+                      || (details.ubicacion_latitud != null && details.ubicacion_longitud != null
+                        ? `https://www.google.com/maps/search/?api=1&query=${details.ubicacion_latitud},${details.ubicacion_longitud}`
+                        : null);
+                    return (
+                      <>
+                        {type === 'tienda' && (
+                          <>
+                            <p className="font-semibold leading-tight">{details.sucursal_nombre || 'Sucursal'}</p>
+                            {details.sucursal_direccion && <DireccionResumen direccion={details.sucursal_direccion} />}
+                          </>
+                        )}
+                        {type === 'envio_nacional' && (
+                          <>
+                            {details.estado && <p className="font-semibold">Destino: {details.ciudad ? `${details.ciudad}, ` : ""}{details.estado}</p>}
+                            <div className="flex flex-wrap items-center gap-x-2">
+                              <span>Empresa de envío: {details.transportista === 'OTRA' ? details.transportista_otro || 'Otra' : details.transportista || 'MRW'}</span>
+                              {(details.agencia_codigo || details.agencia_mrw_codigo) && (
+                                <>
+                                  <span aria-hidden="true" className="text-current/50">·</span>
+                                  <span>Código de agencia: {details.agencia_codigo || details.agencia_mrw_codigo}</span>
+                                </>
+                              )}
+                            </div>
+                            <div>Dirección: <DireccionResumen direccion={details.agencia_direccion || details.agencia_mrw_direccion || '-'} /></div>
+                          </>
+                        )}
+                        {type === 'delivery' && locationLink && (
+                          <a className="mt-1 inline-block underline" href={locationLink} target="_blank" rel="noreferrer">
+                            Ver ubicación de delivery en Google Maps
+                          </a>
+                        )}
+                      </>
+                    );
+                  })()}
+                </div>
+              )}
+              <EditarEntregaDialog
+                pedido={selectedPedido}
+                abierto={editandoEntrega && Boolean(selectedPedido)}
+                onCerrar={() => setEditandoEntrega(false)}
+                onGuardado={entregaGuardada}
+              />
               {cuponDetalle && (
                 <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
                   <TicketPercent className="w-4 h-4 shrink-0" />
@@ -2025,43 +2496,118 @@ export default function Pedidos() {
                   {cuponDetalle.pct && <span>· {cuponDetalle.pct} de descuento</span>}
                   <span>· -{cuponDetalle.descuento.toFixed(2)}</span>
                   {cuponDetalle.colaborador && <span>· {cuponDetalle.colaborador}</span>}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="ml-auto h-8 bg-white text-amber-900 hover:bg-amber-100"
+                    onClick={() => void handleQuitarCuponAdmin()}
+                    disabled={quitandoCuponAdmin || (selectedPedido.pagos || []).length > 0 || ['completado', 'cancelado'].includes(String(selectedPedido.estado || '').toLowerCase())}
+                  >
+                    {quitandoCuponAdmin ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : null}
+                    {quitandoCuponAdmin ? 'Quitando...' : 'Quitar cupón'}
+                  </Button>
+                </div>
+              )}
+              {selectedPedido && !cuponDetalle && !selectedPedido.cupon_codigo && (
+                <div className="flex w-full max-w-full flex-col gap-2 rounded-xl border border-border bg-card px-3 py-2.5 text-left sm:w-fit sm:flex-row sm:items-start lg:justify-self-end">
+                  <div className="w-full min-w-0 sm:w-[220px]">
+                    <label htmlFor="cupon-admin-pedido" className="mb-1 block text-[12px] font-semibold text-foreground">Código promocional</label>
+                    <input
+                      id="cupon-admin-pedido"
+                      value={codigoCuponAdmin}
+                      onChange={(event) => setCodigoCuponAdmin(event.target.value.toUpperCase())}
+                      onKeyDown={(event) => { if (event.key === 'Enter') void handleAplicarCuponAdmin(); }}
+                      placeholder="Ej. MIRRA10"
+                      maxLength={64}
+                      disabled={aplicandoCuponAdmin || (selectedPedido.pagos || []).length > 0 || ['completado', 'cancelado'].includes(String(selectedPedido.estado || '').toLowerCase())}
+                      className="h-9 w-full rounded-[10px] border border-input bg-background px-3 text-xs font-semibold uppercase outline-none focus:border-foreground"
+                    />
+                    {(selectedPedido.pagos || []).length > 0 && <p className="mt-1 text-xs text-amber-800">No se puede aplicar un cupón después de registrar un pago.</p>}
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => void handleAplicarCuponAdmin()}
+                    disabled={aplicandoCuponAdmin || !codigoCuponAdmin.trim() || (selectedPedido.pagos || []).length > 0 || ['completado', 'cancelado'].includes(String(selectedPedido.estado || '').toLowerCase())}
+                    className="mt-0 h-9 shrink-0 rounded-[10px] px-3 text-[12px] sm:mt-[22px]"
+                  >
+                    {aplicandoCuponAdmin ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <TicketPercent className="mr-1.5 h-3.5 w-3.5" />}
+                    {aplicandoCuponAdmin ? 'Aplicando...' : 'Aplicar cupón'}
+                  </Button>
+                </div>
+              )}
+              </div>
+              {mayorDetalle && (
+                <div className={`flex flex-wrap items-center gap-2 rounded-lg border px-3 py-2 text-sm ${mayorDetalle.quitado ? 'border-gray-200 bg-gray-50 text-gray-700' : 'border-amber-200 bg-amber-50 text-amber-800'}`}>
+                  <TicketPercent className="w-4 h-4 shrink-0" />
+                  {mayorDetalle.quitado ? (
+                    <span className="font-medium">Descuento al mayor quitado{mayorDetalle.pct ? ` (${mayorDetalle.pct})` : ''}</span>
+                  ) : (
+                    <>
+                      <span className="font-medium">Descuento al mayor aplicado</span>
+                      {mayorDetalle.pct && <span>· {mayorDetalle.pct}</span>}
+                      <span>· -{mayorDetalle.descuento.toFixed(2)}</span>
+                    </>
+                  )}
+                  {!/^complet/i.test(String(selectedPedido?.estado || '')) && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="ml-auto h-8 bg-white"
+                      disabled={cambiandoMayor}
+                      onClick={() => void cambiarDescuentoMayor(mayorDetalle.quitado)}
+                    >
+                      {cambiandoMayor ? 'Guardando...' : mayorDetalle.quitado ? 'Volver a aplicar' : 'Quitar (Cashea)'}
+                    </Button>
+                  )}
                 </div>
               )}
             </DialogHeader>
 
-            <div id="modal-scroll-container" className={`flex-1 overflow-y-auto p-4 sm:p-6 bg-gray-50/50 space-y-6 min-h-0 ${showPaymentInline ? 'hidden' : ''}`}>
+            <div id="modal-scroll-container" className={`flex-none sm:flex-1 sm:overflow-y-auto tablet:flex-none tablet:overflow-visible p-4 sm:p-6 bg-[#f8f6f4] space-y-5 sm:min-h-0 ${showPaymentInline ? 'hidden' : ''}`}>
               {detailLoading ? (
                 <div className="flex items-center justify-center py-20 text-gray-400">
                   <Loader2 className="w-8 h-8 animate-spin mr-2" />
                   <span>Cargando detalle...</span>
                 </div>
               ) : selectedPedido ? (
-                <div className={`space-y-6 ${showPaymentInline ? 'hidden' : ''}`}>
+                <div className={`space-y-5 ${showPaymentInline ? 'hidden' : ''}`}>
                   <div className="flex justify-between items-center">
                     <div />
-                    <div>
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void copiarPedidoParaWhatsApp()}
+                        disabled={ajustesDirty || detailLoading}
+                        title={ajustesDirty ? 'Guarda los descuentos o recargos antes de copiar' : 'Copiar mensaje de confirmación para WhatsApp'}
+                      >
+                        <ClipboardCopy className="mr-2 h-4 w-4" />
+                        Copiar pedido
+                      </Button>
                       <Button size="sm" variant="outline" onClick={async () => { await loadProductosOptions(); setAddProductId(null); setAddPresentacionId(null); setAddPrecio(null); setAddCantidad(1); setProductSearchTerm(''); setShowProductDropdown(false); setAddModalOpen(true); }}>Agregar producto</Button>
                     </div>
                   </div>
-                  <div className="overflow-auto">
+                  <div className="overflow-auto rounded-xl border border-gray-200 bg-white shadow-sm">
                     <table className="w-full table-auto text-sm">
-                      <thead>
-                        <tr className="text-left text-xs text-muted-foreground">
-                          <th className="pb-2">Imagen</th>
-                          <th className="pb-2">Nombre</th>
-                          <th className="pb-2">Precio</th>
-                          <th className="pb-2">Costo</th>
-                          <th className="pb-2">Cantidad</th>
-                          <th className="pb-2">Subtotal</th>
-                          <th className="pb-2">Producción</th>
+                      <thead className="bg-gray-50/80">
+                        <tr className="text-left text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                          <th className="px-4 py-3">Producto</th>
+                          {/* Títulos abreviados; al pasar el ratón se ve el nombre completo */}
+                          <th className="hidden px-3 py-3 text-right sm:table-cell" title="Precio">Precio</th>
+                          <th className="hidden px-3 py-3 text-center sm:table-cell" title="Cantidad">Cant.</th>
+                          <th className="px-3 py-3 text-right" title="Subtotal">Subtotal</th>
+                          <th className="hidden px-3 py-3 text-center md:table-cell" title="Producción">Producción</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {Array.isArray(selectedPedido.productos) && selectedPedido.productos.map((it: any) => (
-                          <tr key={it.id} className="border-t">
-                            <td className="py-2 w-16">
-                              <div className="w-12 h-12 rounded overflow-hidden bg-gray-100">
-                                <img src={getImageUrl(it)} alt={it.producto_nombre || ''} className="w-full h-full object-cover" onError={(e) => {
+                        {Array.isArray(selectedPedido.productos) && ordenarPorTamano(selectedPedido.productos).map((it: any) => (
+                          <tr key={it.id} className="border-t border-gray-100 transition-colors hover:bg-muted/60">
+                            <td className="px-3 py-3 align-middle sm:px-4">
+                              <div className="flex min-w-0 items-center gap-3">
+                                <div className="hidden h-12 w-12 shrink-0 overflow-hidden rounded-lg bg-gray-100 ring-1 ring-gray-200 md:block">
+                                  <img src={getImageUrl(it)} alt={it.producto_nombre || ''} className="h-full w-full object-cover" onError={(e) => {
                                   const t = e.currentTarget as HTMLImageElement;
                                   t.onerror = null;
                                   // Usar una imagen aleatoria del asset folder como fallback
@@ -2069,98 +2615,107 @@ export default function Pedidos() {
                                   const randomFallback = fallbackImages[Math.floor(Math.random() * fallbackImages.length)];
                                   t.src = randomFallback;
                                   console.error('[Pedidos] image load failed, using fallback:', t.src);
-                                }} />
-                              </div>
-                            </td>
-                            <td className="py-2 align-top">
-                              <div className="font-medium">{it.producto_nombre || it.nombre || '-'}</div>
-                              <div className="text-xs text-muted-foreground mt-1">
-                                {(() => {
-                                  // Mostrar componentes asociados a la línea (si vienen) y/o componentes de la orden de producción referenciada
-                                  const compsFromLine = Array.isArray(it?.componentes) ? it.componentes.map((c: any) => {
-                                    const unit = Number(c?.cantidad_por_unidad ?? c?.cantidad ?? 0) || 0;
-                                    const total = Number(c?.cantidad_total ?? (unit * Number(it?.cantidad ?? 1))) || 0;
-                                    return {
-                                      id: Number(c?.materia_prima_id ?? c?.id ?? 0) || null,
-                                      nombre: c?.materia_prima_nombre ?? c?.materia_nombre ?? c?.nombre ?? null,
-                                      unidad: c?.unidad ?? c?.u ?? '',
-                                      cantidad: total,
-                                    };
-                                  }) : [];
-
-                                  const refId = Number(it?.orden_id ?? it?.orden_produccion_id ?? it?.ordenes_produccion_id ?? it?.produccion_id ?? it?.produccionId ?? null);
-                                  let compsFromOrder: any[] = [];
-                                  if (Number.isFinite(refId) && refId > 0) {
-                                    const od = ordenDetailsMap[refId];
-                                    const ordObj = od?.orden ?? od ?? {};
-                                    const compList = Array.isArray(od?.componentes) ? od.componentes : (Array.isArray(ordObj?.componentes) ? ordObj.componentes : []);
-                                    if (Array.isArray(compList) && compList.length > 0) {
-                                      compsFromOrder = compList.map((c: any) => {
-                                        const cantidadPorUnidad = Number(c?.cantidad_por_unidad ?? c?.cantidad ?? 0) || 0;
-                                        const cantidadTotal = Number(c?.cantidad_total ?? (cantidadPorUnidad * Number(ordObj?.cantidad ?? 0))) || 0;
+                                  }} />
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                  <div className="font-medium leading-snug text-foreground [overflow-wrap:anywhere]">{it.producto_nombre || it.nombre || '-'}</div>
+                                  {/* Teléfono: cantidad, precio y producción debajo del nombre */}
+                                  <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground sm:hidden">
+                                    <span className="tabular-nums">{it.cantidad} × {fmtDinero(it.precio_venta)}</span>
+                                    <span className={`inline-flex items-center rounded-full border px-1.5 py-[1px] text-[10.5px] font-medium ${it.produccion_creada ? 'border-green-200 bg-green-50 text-green-800' : 'border-amber-200 bg-amber-50 text-amber-800'}`}>{it.produccion_creada ? 'Creada' : 'Pendiente'}</span>
+                                  </div>
+                                  {(it.set_etiqueta === 'mujer' || it.set_etiqueta === 'hombre') && (
+                                    // Vino del Set toda ocasión de la tienda
+                                    <span className="mt-0.5 inline-block rounded-full border border-[#b08a57]/50 px-2 py-0.5 text-[10.5px] font-semibold text-[#7a5c33]">{NOMBRE_SET[it.set_etiqueta as EtiquetaSet]}</span>
+                                  )}
+                                  <div className="mt-1 text-xs text-muted-foreground">
+                                    {(() => {
+                                      // Mostrar componentes asociados a la línea (si vienen) y/o componentes de la orden de producción referenciada
+                                      const compsFromLine = Array.isArray(it?.componentes) ? it.componentes.map((c: any) => {
+                                        const unit = Number(c?.cantidad_por_unidad ?? c?.cantidad ?? 0) || 0;
+                                        const total = Number(c?.cantidad_total ?? (unit * Number(it?.cantidad ?? 1))) || 0;
                                         return {
                                           id: Number(c?.materia_prima_id ?? c?.id ?? 0) || null,
                                           nombre: c?.materia_prima_nombre ?? c?.materia_nombre ?? c?.nombre ?? null,
                                           unidad: c?.unidad ?? c?.u ?? '',
-                                          cantidad: cantidadTotal,
+                                          cantidad: total,
                                         };
-                                      });
-                                    }
-                                  }
+                                      }) : [];
 
-                                  const combined = [...(compsFromLine || []), ...(compsFromOrder || [])];
-                                  if (combined.length > 0) {
-                                    return (
-                                      <div className="mt-1 text-xs space-y-1">
-                                        {combined.map((c: any) => {
-                                          const cid = Number(c?.id ?? c?.materia_prima_id ?? 0) || 0;
-                                          const fallbackName = c?.materia_prima_nombre ?? c?.materia_nombre ?? c?.nombre ?? null;
-                                          const resolvedName = (cid && materiasCostMap && materiasCostMap[cid] && (materiasCostMap[cid].nombre || materiasCostMap[cid].nombre)) ? (materiasCostMap[cid].nombre) : (fallbackName ?? null);
-                                          const displayName = resolvedName ?? `ID ${cid || ''}`;
-                                          return (
-                                            <div key={String(cid || displayName)} className="flex justify-between">
-                                              <div className="break-words">{displayName}</div>
-                                              <div className="text-right">{Number(c.cantidad || 0).toFixed(2)} {c.unidad ?? ''}</div>
-                                            </div>
-                                          );
-                                        })}
-                                      </div>
-                                    );
-                                  }
+                                      const refId = Number(it?.orden_id ?? it?.orden_produccion_id ?? it?.ordenes_produccion_id ?? it?.produccion_id ?? it?.produccionId ?? null);
+                                      let compsFromOrder: any[] = [];
+                                      if (Number.isFinite(refId) && refId > 0) {
+                                        const od = ordenDetailsMap[refId];
+                                        const ordObj = od?.orden ?? od ?? {};
+                                        const compList = Array.isArray(od?.componentes) ? od.componentes : (Array.isArray(ordObj?.componentes) ? ordObj.componentes : []);
+                                        if (Array.isArray(compList) && compList.length > 0) {
+                                          compsFromOrder = compList.map((c: any) => {
+                                            const cantidadPorUnidad = Number(c?.cantidad_por_unidad ?? c?.cantidad ?? 0) || 0;
+                                            const cantidadTotal = Number(c?.cantidad_total ?? (cantidadPorUnidad * Number(ordObj?.cantidad ?? 0))) || 0;
+                                            return {
+                                              id: Number(c?.materia_prima_id ?? c?.id ?? 0) || null,
+                                              nombre: c?.materia_prima_nombre ?? c?.materia_nombre ?? c?.nombre ?? null,
+                                              unidad: c?.unidad ?? c?.u ?? '',
+                                              cantidad: cantidadTotal,
+                                            };
+                                          });
+                                        }
+                                      }
 
-                                  // No hay componentes disponibles: mostrar botón para producir
-                                  return (
-                                    <div className="mt-2 flex items-center gap-2">
-                                      <Button size="sm" variant="outline" onClick={() => openProduceModalForLine(it)}>Producir</Button>
-                                      {/* Botón eliminar línea (solo si no tiene orden de producción asociada) */}
-                                      {(() => {
-                                        const hasOrder = Boolean(it?.orden_produccion_id ?? it?.orden_id ?? it?.ordenes_produccion_id ?? it?.produccion_id ?? it?.produccionId);
-                                        const createdFlag = (it?.produccion_creada === true);
-                                        const canDelete = !hasOrder && !createdFlag;
+                                      const combined = [...(compsFromLine || []), ...(compsFromOrder || [])];
+                                      if (combined.length > 0) {
                                         return (
-                                          <Button
-                                            size="sm"
-                                            variant="destructive"
-                                            onClick={(e) => { e.stopPropagation(); setDeleteLine(it); setDeleteModalOpen(true); }}
-                                            disabled={!canDelete}
-                                            title={canDelete ? 'Eliminar línea' : 'No se puede eliminar: orden de producción asociada'}
-                                          >Eliminar</Button>
+                                          <div className="mt-1 space-y-1 text-xs">
+                                            {combined.map((c: any) => {
+                                              const cid = Number(c?.id ?? c?.materia_prima_id ?? 0) || 0;
+                                              const fallbackName = c?.materia_prima_nombre ?? c?.materia_nombre ?? c?.nombre ?? null;
+                                              const resolvedName = (cid && materiasCostMap && (materiasCostMap[cid]?.nombre)) ? materiasCostMap[cid].nombre : (fallbackName ?? null);
+                                              const displayName = resolvedName ?? `ID ${cid || ''}`;
+                                              return (
+                                                <div key={String(cid || displayName)} className="flex justify-between gap-2">
+                                                  <div className="break-words">{displayName}</div>
+                                                  <div className="shrink-0 text-right">{Number(c.cantidad || 0).toFixed(2)} {c.unidad ?? ''}</div>
+                                                </div>
+                                              );
+                                            })}
+                                          </div>
                                         );
-                                      })()}
-                                    </div>
-                                  );
-                                })()}
+                                      }
+
+                                      // No hay componentes disponibles: mostrar botones de producción y eliminación
+                                      return (
+                                        <div className="mt-2 flex items-center gap-2">
+                                          <Button size="sm" variant="outline" onClick={() => openProduceModalForLine(it)}>Producir</Button>
+                                          {(() => {
+                                            const hasOrder = Boolean(it?.orden_produccion_id ?? it?.orden_id ?? it?.ordenes_produccion_id ?? it?.produccion_id ?? it?.produccionId);
+                                            const createdFlag = (it?.produccion_creada === true);
+                                            const canDelete = !hasOrder && !createdFlag;
+                                            return (
+                                              <Button
+                                                size="sm"
+                                                variant="outline"
+                                                className="border-red-200 text-red-700 hover:bg-red-50 hover:text-red-800"
+                                                onClick={(e) => { e.stopPropagation(); setDeleteLine(it); setDeleteUnits('1'); setDeleteModalOpen(true); }}
+                                                disabled={!canDelete}
+                                                title={canDelete ? 'Eliminar línea' : 'No se puede eliminar: orden de producción asociada'}
+                                              >Eliminar</Button>
+                                            );
+                                          })()}
+                                        </div>
+                                      );
+                                    })()}
+                                  </div>
+                                </div>
                               </div>
                             </td>
-                            <td className="py-2">{typeof it.precio_venta === 'number' ? `$${it.precio_venta.toFixed(2)}` : it.precio_venta}</td>
-                            <td className="py-2">{typeof it.costo === 'number' ? `$${it.costo.toFixed(2)}` : it.costo}</td>
-                            <td className="py-2">{it.cantidad}</td>
-                            <td className="py-2">{typeof it.subtotal === 'number' ? `$${it.subtotal.toFixed(2)}` : it.subtotal}</td>
-                            <td className="py-2">
+                            <td className="hidden whitespace-nowrap px-3 py-3 text-right tabular-nums sm:table-cell">{fmtDinero(it.precio_venta)}</td>
+                            <td className="hidden px-3 py-3 text-center tabular-nums sm:table-cell">{it.cantidad}</td>
+                            <td className="whitespace-nowrap px-3 py-3 text-right font-medium tabular-nums">{fmtDinero(it.subtotal)}</td>
+                            <td className="hidden px-3 py-3 text-center md:table-cell">
                               {it.produccion_creada ? (
-                                <Badge variant="default" className="bg-green-500">Creada</Badge>
+                                <span className="inline-flex items-center rounded-full border border-green-200 bg-green-50 px-2 py-[3px] text-[11.5px] font-medium text-green-800">Creada</span>
                               ) : (
-                                <Badge variant="destructive">Pendiente</Badge>
+                                <span className="inline-flex items-center rounded-full border border-amber-200 bg-amber-50 px-2 py-[3px] text-[11.5px] font-medium text-amber-800">Pendiente</span>
                               )}
                             </td>
                           </tr>
@@ -2169,10 +2724,11 @@ export default function Pedidos() {
                     </table>
                   </div>
 
-                  <div className="space-y-4">
-                    <div className="bg-white border rounded p-4 shadow-sm">
+                  {/* PC grande: descuentos y recargos a la izquierda, total a la derecha */}
+                  <div className="space-y-4 xl:grid xl:grid-cols-[minmax(0,1fr)_360px] xl:items-start xl:gap-4 xl:space-y-0">
+                    <div className="rounded-2xl border border-border bg-card p-4 sm:p-5">
                       <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-2">
-                        <h3 className="text-base font-semibold">Descuentos y recargos</h3>
+                        <h3 className="font-bell-mt text-[19px] font-normal">Descuentos y recargos</h3>
                         {ajustesDirty && (
                           <Badge variant="secondary" className="bg-amber-200 text-amber-900">Cambios sin guardar</Badge>
                         )}
@@ -2184,30 +2740,30 @@ export default function Pedidos() {
                           {ajustesDraft.map((ajuste, index) => {
                             const previewRow = ajustesPreview.ajustes[index];
                             return (
-                              <div key={ajuste.id ?? `ajuste-${index}`} className="grid grid-cols-12 gap-2 items-end">
-                                <div className="col-span-2">
+                              <div key={ajuste.id ?? `ajuste-${index}`} className="grid grid-cols-2 gap-2 items-end rounded-xl border border-border p-2.5 md:grid-cols-[minmax(118px,1.2fr)_minmax(78px,0.8fr)_minmax(84px,0.9fr)_minmax(120px,2fr)_minmax(84px,0.9fr)_auto] md:gap-3 md:border-0 md:p-0">
+                                <div className="col-span-1 md:col-span-1">
                                   <label className="text-xs text-muted-foreground">Tipo</label>
                                   <select
                                     value={ajuste.tipo}
                                     onChange={(e) => handleAjusteChange(index, 'tipo', e.target.value)}
-                                    className="w-full border rounded px-2 py-1 text-sm"
+                                    className="h-9 w-full rounded-[10px] border border-input bg-background px-2.5 text-sm outline-none focus:border-foreground"
                                   >
                                     <option value="descuento">Descuento</option>
                                     <option value="recargo">Recargo</option>
                                   </select>
                                 </div>
-                                <div className="col-span-2">
+                                <div className="col-span-1 md:col-span-1">
                                   <label className="text-xs text-muted-foreground">Modo</label>
                                   <select
                                     value={ajuste.modo}
                                     onChange={(e) => handleAjusteChange(index, 'modo', e.target.value)}
-                                    className="w-full border rounded px-2 py-1 text-sm"
+                                    className="h-9 w-full rounded-[10px] border border-input bg-background px-2.5 text-sm outline-none focus:border-foreground"
                                   >
                                     <option value="porcentaje">%</option>
                                     <option value="monto">Monto</option>
                                   </select>
                                 </div>
-                                <div className="col-span-2">
+                                <div className="col-span-1 md:col-span-1">
                                   <label className="text-xs text-muted-foreground">{ajuste.modo === 'porcentaje' ? 'Porcentaje' : 'Monto ($)'}</label>
                                   <input
                                     type="number"
@@ -2215,24 +2771,27 @@ export default function Pedidos() {
                                     step="0.01"
                                     value={ajuste.valor}
                                     onChange={(e) => handleAjusteChange(index, 'valor', e.target.value)}
-                                    className="w-full border rounded px-2 py-1 text-sm"
+                                    className="h-9 w-full rounded-[10px] border border-input bg-background px-2.5 text-sm outline-none focus:border-foreground"
                                   />
                                 </div>
-                                <div className="col-span-4">
+                                <div className="col-span-2 md:col-span-1">
                                   <label className="text-xs text-muted-foreground">Motivo</label>
                                   <input
                                     type="text"
                                     value={ajuste.motivo}
                                     onChange={(e) => handleAjusteChange(index, 'motivo', e.target.value)}
-                                    className="w-full border rounded px-2 py-1 text-sm"
+                                    className="h-9 w-full rounded-[10px] border border-input bg-background px-2.5 text-sm outline-none focus:border-foreground"
                                     placeholder="Ej. Descuento promocional"
                                   />
                                 </div>
-                                <div className="col-span-1 text-right text-sm font-medium">
-                                  {previewRow ? `$${previewRow.monto_aplicado.toFixed(2)}` : '$0.00'}
+                                <div className="col-span-1 md:col-span-1">
+                                  <label className="text-xs text-muted-foreground">Monto</label>
+                                  <div className="flex h-9 items-center justify-end rounded-[10px] bg-muted px-2.5 text-sm font-semibold tabular-nums">
+                                    {previewRow ? `$${previewRow.monto_aplicado.toFixed(2)}` : '$0.00'}
+                                  </div>
                                 </div>
-                                <div className="col-span-1 flex justify-end">
-                                  <Button size="sm" variant="ghost" onClick={() => handleRemoveAjuste(index)} className="text-red-500 hover:text-red-600">
+                                <div className="col-span-1 flex justify-end md:col-span-1">
+                                  <Button size="sm" variant="destructive" onClick={() => handleRemoveAjuste(index)} className="h-9 w-full md:w-auto">
                                     Quitar
                                   </Button>
                                 </div>
@@ -2255,6 +2814,8 @@ export default function Pedidos() {
                       </div>
                       <div className="mt-3 text-xs text-muted-foreground">
                         Vista previa: Subtotal ${ajustesPreview.total_base.toFixed(2)}
+                        {ajustesPreview.descuento_cupon > 0 && ` - cupón $${ajustesPreview.descuento_cupon.toFixed(2)}`}
+                        {ajustesPreview.descuento_mayor > 0 && ` - al mayor $${ajustesPreview.descuento_mayor.toFixed(2)}`}
                         {ajustesPreview.total_descuentos > 0 && ` - $${ajustesPreview.total_descuentos.toFixed(2)}`}
                         {ajustesPreview.total_recargos > 0 && ` + $${ajustesPreview.total_recargos.toFixed(2)}`}
                         {' = '}
@@ -2263,21 +2824,27 @@ export default function Pedidos() {
                     </div>
 
                     <div className="flex justify-end">
-                      <div className="text-right space-y-1">
-                        <div className="text-sm text-muted-foreground">Subtotal</div>
+                      <div className="w-full max-w-sm rounded-2xl border border-border bg-card p-4 text-right space-y-1.5 xl:max-w-none">
+                        <div className="text-sm text-gray-500">Subtotal</div>
                         <div className="text-sm font-medium">${persistedTotals.base.toFixed(2)}</div>
                         {cuponDetalle && (
                           <div className="text-sm text-amber-700">
                             - Cupón {cuponDetalle.codigo}{cuponDetalle.pct ? ` (${cuponDetalle.pct})` : ''}: ${cuponDetalle.descuento.toFixed(2)}
                           </div>
                         )}
-                        {persistedTotals.descuentos > 0 && (
-                          <div className="text-sm text-red-500">- Descuentos: ${persistedTotals.descuentos.toFixed(2)}</div>
+                        {mayorDetalle && !mayorDetalle.quitado && (
+                          <div className="text-sm text-amber-700">
+                            - Descuento al mayor{mayorDetalle.pct ? ` (${mayorDetalle.pct})` : ''}: ${mayorDetalle.descuento.toFixed(2)}
+                          </div>
+                        )}
+                        {persistedTotals.descuentosAjustes > 0 && (
+                          <div className="text-sm text-red-500">- Descuentos: ${persistedTotals.descuentosAjustes.toFixed(2)}</div>
                         )}
                         {persistedTotals.recargos > 0 && (
-                          <div className="text-sm text-rose-600">+ Recargos: ${persistedTotals.recargos.toFixed(2)}</div>
+                          <div className="text-sm text-foreground">+ Recargos: ${persistedTotals.recargos.toFixed(2)}</div>
                         )}
-                        <div className="text-lg font-semibold">Total final: ${persistedTotals.final.toFixed(2)}</div>
+                        <div className="mt-2 border-t border-border pt-2 text-[10.5px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">Total final</div>
+                        <div className="font-bell-mt text-[34px] leading-tight text-foreground">${persistedTotals.final.toFixed(2)}</div>
                         {tasaActual ? (
                           <div className="text-sm text-muted-foreground">
                             Convertido: <strong>{tasaSimbolo} {roundMoney(persistedTotals.final * tasaActual).toFixed(2)}</strong>
@@ -2558,7 +3125,7 @@ export default function Pedidos() {
 
             {/* Modal para agregar producto al pedido */}
             <Dialog open={addModalOpen} onOpenChange={setAddModalOpen}>
-              <DialogContent className="max-w-md bg-gradient-to-br from-white to-rose-50 rounded-lg shadow-lg border border-rose-100 overflow-visible">
+              <DialogContent className="max-w-md rounded-2xl border border-border bg-card shadow-lg overflow-visible">
                 <DialogHeader>
                   <DialogTitle>Agregar producto</DialogTitle>
                   <DialogDescription>Agregar un nuevo producto a este pedido.</DialogDescription>
@@ -2566,15 +3133,19 @@ export default function Pedidos() {
                 <div className="p-2 space-y-3">
                   <div className="relative">
                     <label className="text-sm">Producto</label>
-                    <input type="text" placeholder="Escribe para buscar producto..." className="w-full mt-1 border rounded px-2 py-1 focus:outline-none focus:ring-2 focus:ring-rose-200" value={productSearchTerm} onChange={(e) => { setProductSearchTerm(e.target.value); setShowProductDropdown(true); setAddProductId(null); setPresentacionesOptions([]); setAddPresentacionId(null); setAddPrecio(null); }} />
+                    <input type="text" placeholder="Escribe para buscar producto..." className="w-full mt-1 border rounded px-2 py-1 focus:outline-none focus:ring-2 focus:ring-border" value={productSearchTerm} onChange={(e) => { setProductSearchTerm(e.target.value); setShowProductDropdown(true); setAddProductId(null); setPresentacionesOptions([]); setAddPresentacionId(null); setAddPrecio(null); }} />
                     {showProductDropdown && (
                       <ul className="absolute z-50 left-0 right-0 mt-1 max-h-60 overflow-auto bg-white border rounded shadow">
                         {productSearchLoading ? (
                           <li className="p-2 text-sm text-gray-500">Buscando...</li>
                         ) : (productosOptions && productosOptions.length > 0) ? (
                           productosOptions.map((pr: any) => (
-                            <li key={pr.id} className="p-2 hover:bg-rose-50 cursor-pointer text-sm" onClick={async () => { setAddProductId(Number(pr.id)); setProductSearchTerm(pr.nombre ?? pr.name ?? pr.producto_nombre ?? `#${pr.id}`); setShowProductDropdown(false); await loadPresentacionesForProduct(Number(pr.id)); }}>
+                            <li key={pr.id} className="p-2 hover:bg-muted cursor-pointer text-sm" onClick={async () => { setAddProductId(Number(pr.id)); setProductSearchTerm(pr.nombre ?? pr.name ?? pr.producto_nombre ?? `#${pr.id}`); setShowProductDropdown(false); await loadPresentacionesForProduct(Number(pr.id)); }}>
                               {pr.nombre ?? pr.name ?? pr.producto_nombre ?? `#${pr.id}`}
+                              {/* Nombre Mirra de la ficha (también se puede buscar por él) */}
+                              {pr.ficha?.nombre_mirra && <span className="block text-xs text-gray-500">{pr.ficha.nombre_mirra}</span>}
+                              {/* Oculto en la tienda: el cliente no lo ve, pero se puede vender desde aquí */}
+                              {pr.oculto && <span className="mt-0.5 inline-block rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">Oculto en la tienda</span>}
                             </li>
                           ))
                         ) : (
@@ -2593,7 +3164,7 @@ export default function Pedidos() {
                           <div className="text-sm text-gray-500">No hay presentaciones disponibles</div>
                         ) : (
                           presentacionesOptions.map((pr: any) => (
-                            <label key={pr.id} className="flex items-center gap-2 p-2 border rounded hover:bg-rose-50 cursor-pointer">
+                            <label key={pr.id} className="flex items-center gap-2 p-2 border rounded hover:bg-muted cursor-pointer">
                               <input type="radio" name="presentacion" className="w-4 h-4" checked={Number(addPresentacionId) === Number(pr.id)} onChange={() => { setAddPresentacionId(Number(pr.id)); setAddPrecio(pr.precio_venta ?? null); }} />
                               <div className="flex-1 text-sm">
                                 <div className="font-medium">{pr.nombre ?? `#${pr.id}`}</div>
@@ -2607,7 +3178,7 @@ export default function Pedidos() {
                   </div>
                   <div>
                     <label className="text-sm">Cantidad</label>
-                    <input type="number" min={1} step={1} className="w-full mt-1 border rounded px-2 py-1 focus:outline-none focus:ring-2 focus:ring-rose-200" value={addCantidad} onChange={(e) => { const parsed = parseInt(String(e.target.value), 10); setAddCantidad(Number.isFinite(parsed) && parsed >= 1 ? parsed : 1); }} />
+                    <input type="number" min={1} step={1} className="w-full mt-1 border rounded px-2 py-1 focus:outline-none focus:ring-2 focus:ring-border" value={addCantidad} onChange={(e) => { const parsed = parseInt(String(e.target.value), 10); setAddCantidad(Number.isFinite(parsed) && parsed >= 1 ? parsed : 1); }} />
                     <div className="text-xs text-gray-500 mt-1">Ingrese un número entero (unidades)</div>
                   </div>
                   <div>
@@ -2616,7 +3187,7 @@ export default function Pedidos() {
                   </div>
                 </div>
                 <DialogFooter>
-                  <Button variant="outline" onClick={() => setAddModalOpen(false)} disabled={addSubmitting} className="hover:bg-rose-50">Cancelar</Button>
+                  <Button variant="outline" onClick={() => setAddModalOpen(false)} disabled={addSubmitting} className="hover:bg-muted">Cancelar</Button>
                   <Button disabled={addSubmitting} onClick={async () => {
                     if (!selectedPedido?.id) return;
                     if ((selectedPedido?.estado || '').toString().toLowerCase() === 'completado' || (selectedPedido?.estado || '').toString().toLowerCase() === 'cancelado') {
@@ -2692,14 +3263,14 @@ export default function Pedidos() {
                     } finally {
                       setAddSubmitting(false);
                     }
-                  }} className="bg-rose-600 hover:bg-rose-700 text-white">{addSubmitting ? 'Enviando...' : 'Agregar'}</Button>
+                  }} className="bg-foreground text-white hover:bg-black">{addSubmitting ? 'Enviando...' : 'Agregar'}</Button>
                 </DialogFooter>
               </DialogContent>
             </Dialog>
 
             {/* Formulario de registro de pago embebido en el detalle del pedido (se muestra dentro del dialog) */}
             {selectedPedido && showPaymentInline && (
-              <div className="flex-1 min-h-0 mt-4 p-0 overflow-y-auto">
+              <div className="flex-none sm:flex-1 sm:min-h-0 p-0 sm:overflow-y-auto">
                 <PaymentByBank
                   embedded={true}
                   pedidoId={selectedPedido?.id ?? 0}
@@ -2752,26 +3323,27 @@ export default function Pedidos() {
                   }}
                   onClose={() => setShowPaymentInline(false)}
                 />
-                <div className="mt-3">
-                  <Button variant="outline" onClick={() => setShowPaymentInline(false)}>Volver al pedido</Button>
-                </div>
               </div>
             )}
 
-            <DialogFooter className="p-4 bg-white border-t shrink-0 z-10 mt-auto w-full">
-              <div className="w-full flex flex-col md:flex-row items-center justify-between gap-2">
-                <div className="flex gap-2">
+            {/* Teléfono: fijo abajo y compacto (menos alto) para que se vean los productos; tablet y PC igual que antes */}
+            {/* Mientras se registra el pago, el pie del pedido se oculta: el pago tiene su propio botón */}
+            <DialogFooter className={`${showPaymentInline ? 'hidden' : ''} sticky bottom-0 sm:static tablet:sticky p-2.5 sm:p-4 bg-card border-t border-border shrink-0 z-10 mt-auto w-full flex-col sm:flex-col sm:space-x-0 gap-1.5 sm:gap-2 shadow-[0_-6px_20px_rgba(15,23,42,0.04)]`}>
+              {/* Resumen por tamaño, a la vista justo antes de completar (sirve para revisar el paquete) */}
+              <ResumenTamanos lineas={selectedPedido?.productos} conTotal className="w-full" />
+              <div className="w-full flex flex-col md:flex-row tabletv:flex-wrap items-stretch md:items-center justify-between gap-2">
+                <div className="grid grid-cols-1 gap-1.5 sm:gap-2 md:flex">
                   <Button size="lg" variant="default" onClick={() => {
                     if (ajustesDirty) {
                       toast.error('Guarda los ajustes antes de registrar el pago');
                       return;
                     }
                     setShowPaymentInline(true);
-                  }} disabled={selectedPedido?.estado === 'Cancelado' || isPedidoPaid(selectedPedido) || hasPendingProductionLines(selectedPedido) || ajustesDirty} className="bg-gradient-to-r from-rose-500 to-rose-600 hover:from-rose-600 hover:to-rose-700 text-white">
+                  }} disabled={selectedPedido?.estado === 'Cancelado' || isPedidoPaid(selectedPedido) || hasPendingProductionLines(selectedPedido) || ajustesDirty} className="h-10 sm:h-11 bg-foreground text-white hover:bg-black">
                     Registrar pago y completar
                   </Button>
                   {selectedPedido?.estado === 'Completado' && (
-                    <Button size="lg" variant={showPaymentsView ? 'default' : 'outline'} onClick={() => {
+                    <Button size="lg" className="h-10 sm:h-11" variant={showPaymentsView ? 'default' : 'outline'} onClick={() => {
                       if (showPaymentsView) {
                         setShowPaymentsView(false);
                       } else {
@@ -2779,8 +3351,11 @@ export default function Pedidos() {
                         setTimeout(() => {
                           const panel = document.getElementById('payments-view-panel');
                           const container = document.getElementById('modal-scroll-container');
-                          if (panel && container) {
+                          // En teléfono se desliza todo el detalle (no esta zona): ahí basta con llevar el panel a la vista
+                          if (panel && container && container.scrollHeight > container.clientHeight) {
                             container.scrollTo({ top: panel.offsetTop - container.offsetTop - 16, behavior: 'smooth' });
+                          } else if (panel) {
+                            panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
                           }
                         }, 50);
                       }
@@ -2788,15 +3363,21 @@ export default function Pedidos() {
                       {showPaymentsView ? 'Ocultar pagos' : 'Ver pagos'}
                     </Button>
                   )}
-                  <Button size="lg" variant="destructive" onClick={completarSinPago} disabled={completing || selectedPedido?.estado === 'Completado' || selectedPedido?.estado === 'Cancelado' || hasPendingProductionLines(selectedPedido) || ajustesDirty}>
+                  <Button size="lg" variant="outline" className="h-10 sm:h-11 border-amber-600/40 bg-transparent text-amber-800 hover:bg-amber-50 hover:text-amber-900" onClick={completarSinPago} disabled={completing || selectedPedido?.estado === 'Completado' || selectedPedido?.estado === 'Cancelado' || hasPendingProductionLines(selectedPedido) || ajustesDirty}>
                     {completing ? 'Procesando...' : 'Completar sin registrar pago'}
                   </Button>
                 </div>
-                <div className="flex gap-2">
-                  <Button variant="outline" onClick={handleCancelarPedido} disabled={canceling || selectedPedido?.estado === 'Completado' || selectedPedido?.estado === 'Cancelado'} className="hover:bg-slate-50">
-                    {canceling ? 'Procesando...' : 'Cancelar pedido'}
-                  </Button>
-                  <Button variant="ghost" onClick={closeDetalle}>Cerrar</Button>
+                <div className="grid grid-cols-2 gap-1.5 sm:gap-2 md:flex">
+                  {selectedPedido?.estado === 'Cancelado' ? (
+                    <Button variant="outline" onClick={handleActivarPedido} disabled={canceling} className="h-9 sm:h-10 border-emerald-300 bg-transparent text-emerald-800 hover:bg-emerald-50 hover:text-emerald-900">
+                      {canceling ? 'Procesando...' : 'Activar pedido'}
+                    </Button>
+                  ) : (
+                    <Button variant="outline" onClick={handleCancelarPedido} disabled={canceling || selectedPedido?.estado === 'Completado'} className="h-9 sm:h-10 border-red-200 bg-transparent text-red-700 hover:bg-red-50 hover:text-red-800">
+                      {canceling ? 'Procesando...' : 'Cancelar pedido'}
+                    </Button>
+                  )}
+                  <Button variant="ghost" className="h-9 sm:h-10" onClick={closeDetalle}>Cerrar</Button>
                 </div>
               </div>
             </DialogFooter>
@@ -2810,18 +3391,50 @@ export default function Pedidos() {
               <DialogTitle>Eliminar línea</DialogTitle>
               <DialogDescription>Confirme la eliminación de la línea del pedido. Esta acción no se puede deshacer.</DialogDescription>
             </DialogHeader>
-            <div className="p-2">
-              <div className="text-sm">{deleteLine ? `${deleteLine.producto_nombre || deleteLine.nombre || 'Línea #' + deleteLine.id}` : '¿Eliminar esta línea?'} </div>
-            </div>
-            <DialogFooter>
-              <Button variant="outline" onClick={() => { setDeleteModalOpen(false); setDeleteLine(null); }} disabled={deleteSubmitting}>Cancelar</Button>
-              <Button variant="destructive" onClick={handleDeleteLineConfirmed} disabled={deleteSubmitting}>{deleteSubmitting ? 'Eliminando...' : 'Eliminar'}</Button>
-            </DialogFooter>
+            {(() => {
+              const lineQuantity = Number(deleteLine?.cantidad) || 1;
+              const lineName = deleteLine ? `${deleteLine.producto_nombre || deleteLine.nombre || 'Línea #' + deleteLine.id}` : '¿Eliminar esta línea?';
+              const units = Number(deleteUnits);
+              const validUnits = Number.isInteger(units) && units >= 1 && units <= lineQuantity;
+              return (
+                <>
+                  <div className="space-y-3 p-2">
+                    <div className="text-sm">{lineName}{lineQuantity > 1 ? ` (${lineQuantity} unidades)` : ''}</div>
+                    {lineQuantity > 1 && (
+                      <label className="block space-y-1 text-sm">
+                        <span className="font-medium">Unidades a quitar</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={lineQuantity}
+                          step={1}
+                          value={deleteUnits}
+                          onChange={(e) => setDeleteUnits(e.target.value)}
+                          className="w-28 rounded border px-2 py-1"
+                        />
+                        <span className="block text-xs text-muted-foreground">Máximo {lineQuantity}</span>
+                      </label>
+                    )}
+                  </div>
+                  <DialogFooter className="gap-2">
+                    <Button variant="outline" onClick={() => { setDeleteModalOpen(false); setDeleteLine(null); }} disabled={deleteSubmitting}>Cancelar</Button>
+                    {lineQuantity > 1 && units < lineQuantity && (
+                      <Button variant="destructive" onClick={() => void handleDeleteLineConfirmed(units)} disabled={deleteSubmitting || !validUnits}>
+                        {deleteSubmitting ? 'Quitando...' : `Quitar ${validUnits ? units : ''} ${units === 1 ? 'unidad' : 'unidades'}`}
+                      </Button>
+                    )}
+                    <Button variant="destructive" onClick={() => void handleDeleteLineConfirmed('all')} disabled={deleteSubmitting}>
+                      {deleteSubmitting ? 'Eliminando...' : lineQuantity > 1 ? 'Quitar todas' : 'Eliminar'}
+                    </Button>
+                  </DialogFooter>
+                </>
+              );
+            })()}
           </DialogContent>
         </Dialog>
         {/* Modal para producir desde una línea del pedido */}
         <Dialog open={prodModalOpen} onOpenChange={setProdModalOpen}>
-          <DialogContent className="max-w-lg bg-gradient-to-br from-white to-emerald-50 rounded-lg shadow-lg border border-emerald-100">
+          <DialogContent className="max-w-lg rounded-2xl border border-border bg-card shadow-lg">
             <DialogHeader>
               <DialogTitle>Producir</DialogTitle>
               <DialogDescription>Crear producción a partir de la fórmula asociada a la línea.</DialogDescription>
@@ -2892,7 +3505,7 @@ export default function Pedidos() {
             </div>
             <DialogFooter>
               <Button variant="outline" onClick={() => setProdModalOpen(false)} className="hover:bg-emerald-50">Cancelar</Button>
-              <Button disabled={prodSubmitting} onClick={handleProduceFromLine} className="bg-gradient-to-r from-emerald-500 to-emerald-600 hover:from-emerald-600 hover:to-emerald-700 text-white">{prodSubmitting ? 'Generando...' : 'Producir'}</Button>
+              <Button disabled={prodSubmitting} onClick={handleProduceFromLine} className="bg-foreground text-white hover:bg-black">{prodSubmitting ? 'Generando...' : 'Producir'}</Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>

@@ -2,9 +2,45 @@ import React, { useEffect, useState } from 'react';
 import { X, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
-import { getBancos, getFormasPago, completarPedidoVenta, completarPedidoAtomico, createPago, getPedidoVenta, getTasaBySimbolo, getTasasCambio, apiFetch, getOrdenProduccionDetailed, completarOrdenProduccion, getAlmacenes } from '../integrations/api';
+import { mensajeConDetalles } from '@/lib/utils';
+import { getBancos, getFormasPago, completarPedidoVenta, completarPedidoAtomico, createPago, getPedidoVenta, getTasaBySimbolo, getTasasCambio, apiFetch, getOrdenProduccionDetailed, completarOrdenProduccion, getAlmacenes, getPagosByPedido } from '../integrations/api';
 // helpers
 const normalizeSymbol = (s: any) => s ? String(s).toUpperCase().replace(/[^A-Z0-9]/g, '') : null;
+
+// Borradores de pago guardados en el dispositivo (uno por pedido); se descartan a los 2 días
+const PREFIJO_BORRADOR = 'mirra_borrador_pago_';
+const VIGENCIA_BORRADOR_MS = 2 * 24 * 60 * 60 * 1000;
+function limpiarBorradoresViejos() {
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i -= 1) {
+      const k = localStorage.key(i);
+      if (!k || !k.startsWith(PREFIJO_BORRADOR)) continue;
+      try {
+        const d = JSON.parse(localStorage.getItem(k) || 'null');
+        if (!d || Date.now() - Number(d.guardado) > VIGENCIA_BORRADOR_MS) localStorage.removeItem(k);
+      } catch { localStorage.removeItem(k); }
+    }
+  } catch { /* sin almacenamiento */ }
+}
+
+// Pagos registrados de un pedido (el detalle del pedido no los trae: se piden aparte, como en "Ver pagos")
+async function pagosRegistrados(pedidoId: number): Promise<any[]> {
+  try {
+    const r: any = await getPagosByPedido(pedidoId);
+    return Array.isArray(r) ? r : (Array.isArray(r?.data) ? r.data : []);
+  } catch { return []; }
+}
+
+// El servidor responde los errores como {"error":"..."}: mostrar solo el texto
+function textoError(e: any, porDefecto = 'Error registrando pago'): string {
+  const raw = e?.message ? String(e.message) : '';
+  if (!raw) return porDefecto;
+  try {
+    const j = JSON.parse(raw);
+    if (j && typeof j === 'object' && (j.error || j.message)) return mensajeConDetalles(j, String(j.error || j.message));
+  } catch { /* no era JSON */ }
+  return raw;
+}
 function extractMonedaFromDetalles(detalles: any) {
   try {
     console.log('PaymentByBank.extractMonedaFromDetalles', { detalles });
@@ -95,6 +131,19 @@ export default function PaymentByBank({ pedidoId, onSuccess, onClose, embedded =
   const [pedidoAjustes, setPedidoAjustes] = useState<PedidoAjuste[]>([]);
   const [pedidoData, setPedidoData] = useState<any | null>(null);
   const [paymentMode, setPaymentMode] = useState<'single' | 'multiple'>('single');
+  // Motivos por los que no se pudo producir algún perfume (los da el servidor, con nombres)
+  const erroresProduccion = React.useRef<string[]>([]);
+  // ---- Borrador: lo escrito se guarda en este dispositivo y se recupera al volver a este pedido ----
+  const CLAVE_BORRADOR = `${PREFIJO_BORRADOR}${pedidoId}`;
+  const [borradorRecuperado, setBorradorRecuperado] = useState(false);
+  const formaPendiente = React.useRef<number | null>(null);
+  const pagoTerminado = React.useRef(false);
+  const borrarBorrador = () => { try { localStorage.removeItem(CLAVE_BORRADOR); } catch { /* sin almacenamiento */ } };
+  // Al registrar el pago con éxito se borra el borrador
+  const exito = (d: any) => { pagoTerminado.current = true; borrarBorrador(); if (onSuccess) onSuccess(d); };
+  const avisoPendientes = () => (erroresProduccion.current.length > 0
+    ? erroresProduccion.current.join(' · ')
+    : 'Hay perfumes de este pedido sin producir. Revisa sus órdenes de producción antes de completar el pedido.');
   const [showSuccess, setShowSuccess] = useState(false);
   const [showAside, setShowAside] = useState<boolean>(true);
   const [showAllPayments, setShowAllPayments] = useState<boolean>(false);
@@ -285,6 +334,7 @@ export default function PaymentByBank({ pedidoId, onSuccess, onClose, embedded =
 
   // Intentar completar automáticamente órdenes de producción asociadas a un pedido.
   async function tryAutoCompleteOrdersForPedido(id: number) {
+    erroresProduccion.current = [];
     try {
       try {
         console.log('PaymentByBank.tryAutoCompleteOrdersForPedido.start', { id });
@@ -329,6 +379,8 @@ export default function PaymentByBank({ pedidoId, onSuccess, onClose, embedded =
                 console.log('✅ Orden de producción completada:', oid);
               } catch (eOrd: any) {
                 console.warn(`⚠️ No se pudo completar orden ${oid}:`, eOrd?.message || eOrd);
+                const motivo = textoError(eOrd, '');
+                if (motivo && !erroresProduccion.current.includes(motivo)) erroresProduccion.current.push(motivo);
               }
             } else {
               console.warn('⚠️ No se pudo determinar almacen_venta_id para orden:', oid);
@@ -412,6 +464,60 @@ export default function PaymentByBank({ pedidoId, onSuccess, onClose, embedded =
       setConverted(null);
     }
   }, [selectedBancoId, bancos, globalFormas]);
+
+  // Borrador: recuperar lo que se había escrito para este pedido
+  useEffect(() => {
+    limpiarBorradoresViejos();
+    try {
+      const d = JSON.parse(localStorage.getItem(CLAVE_BORRADOR) || 'null');
+      if (!d || d.v !== 1) return;
+      if (d.modo === 'single' || d.modo === 'multiple') setPaymentMode(d.modo);
+      if (d.bancoId != null) setSelectedBancoId(Number(d.bancoId));
+      formaPendiente.current = d.formaId != null ? Number(d.formaId) : null;
+      setMonto(d.monto || '');
+      setReferencia(d.referencia || '');
+      setFecha(d.fecha || '');
+      if (Array.isArray(d.pagosNuevos) && d.pagosNuevos.length > 0) setPayments((cur) => [...cur, ...d.pagosNuevos]);
+      setBorradorRecuperado(true);
+    } catch { /* borrador dañado o sin almacenamiento */ }
+  }, [pedidoId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // La forma de pago del borrador se aplica cuando el banco ya cargó sus formas
+  useEffect(() => {
+    const id = formaPendiente.current;
+    if (id != null && availableFormas.some((f) => Number(f.id) === id)) {
+      setSelectedFormaId(id);
+      formaPendiente.current = null;
+    }
+  }, [availableFormas]);
+
+  // Borrador: guardar lo que se escribe (medio segundo después del último cambio)
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      if (pagoTerminado.current) return;
+      try {
+        const pagosNuevos = payments.filter((p) => !p?.existing && !p?.id);
+        const vacio = paymentMode === 'single' && !selectedBancoId && !monto && !referencia && !fecha && pagosNuevos.length === 0;
+        if (vacio) { borrarBorrador(); return; }
+        localStorage.setItem(CLAVE_BORRADOR, JSON.stringify({
+          v: 1, guardado: Date.now(), modo: paymentMode, bancoId: selectedBancoId, formaId: selectedFormaId,
+          monto, referencia, fecha, pagosNuevos,
+        }));
+      } catch { /* sin almacenamiento */ }
+    }, 500);
+    return () => window.clearTimeout(t);
+  }, [paymentMode, selectedBancoId, selectedFormaId, monto, referencia, fecha, payments]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  function descartarBorrador() {
+    borrarBorrador();
+    setBorradorRecuperado(false);
+    setPaymentMode('single');
+    setSelectedBancoId(null);
+    setMonto('');
+    setReferencia('');
+    setFecha('');
+    setPayments((cur) => cur.filter((p) => p?.existing || p?.id));
+  }
 
   useEffect(() => {
     // Cuando cambia banco/forma (su moneda), obtener la tasa. NO depende de monto.
@@ -910,6 +1016,10 @@ export default function PaymentByBank({ pedidoId, onSuccess, onClose, embedded =
   })();
 
   const remaining = pedidoTotal !== null ? Math.max(0, Number((pedidoTotal - paymentsEquivalenciaSum - currentInputEquiv).toFixed(2))) : null;
+  // Para los botones de "Varios pagos": lo que falta según la lista (sin el monto que se está escribiendo)
+  const montoEscrito = Number(String(monto || '').replace(',', '.'));
+  const hayMontoEscrito = Number.isFinite(montoEscrito) && montoEscrito > 0;
+  const restanteSinEscrito = pedidoTotal !== null ? Math.max(0, Number((pedidoTotal - paymentsEquivalenciaSum).toFixed(2))) : null;
   // monto bruto en la moneda de la tasa necesario para cubrir el restante (raw = remaining * tasa.monto)
   const amountToPayInCurrency = (tasa && typeof tasa.monto === 'number' && remaining !== null) ? Number((Number(tasa.monto) * Number(remaining)).toFixed(2)) : null;
 
@@ -1051,15 +1161,12 @@ export default function PaymentByBank({ pedidoId, onSuccess, onClose, embedded =
         // Verificar que el pedido ahora incluye los pagos recién creados
         try {
           const fresh = await getPedidoVenta(pedidoId);
-          const pagosList = Array.isArray(fresh?.pagos) ? fresh.pagos :
-            (Array.isArray(fresh?.pagos_venta) ? fresh.pagos_venta :
-              (Array.isArray(fresh?.payments) ? fresh.payments :
-                (Array.isArray(data?.pedido?.pagos) ? data.pedido.pagos : [])));
+          const pagosList = await pagosRegistrados(pedidoId);
 
           if (createdCount > 0 && pagosList.length === 0) {
             setErrors('Pedido completado pero no se detectaron pagos asociados. Revisa la respuesta del servidor.');
             toast.error('Pedido completado pero no se detectaron pagos asociados');
-            if (onSuccess) onSuccess(fresh || data);
+            exito(fresh || data);
             if (onClose) onClose();
             setLoading(false);
             return;
@@ -1067,7 +1174,7 @@ export default function PaymentByBank({ pedidoId, onSuccess, onClose, embedded =
         } catch (e) {
           console.warn('No se pudo verificar pagos tras completar', e);
         }
-        if (onSuccess) onSuccess(data);
+        exito(data);
         toast.success('Pagos registrados y pedido completado correctamente');
         if (onClose) onClose();
       } else {
@@ -1156,7 +1263,7 @@ export default function PaymentByBank({ pedidoId, onSuccess, onClose, embedded =
 
         try { await createMissingOrdersForPedido(pedidoId); } catch (e) { console.debug(e); }
         if (await pedidoHasPendingProduction(pedidoId)) {
-          toast.error('Hay líneas pendientes por producir. Cree las órdenes de producción antes de completar el pedido.');
+          toast.error(avisoPendientes(), { duration: 10000 }); setErrors(avisoPendientes());
           setLoading(false);
           return;
         }
@@ -1164,9 +1271,9 @@ export default function PaymentByBank({ pedidoId, onSuccess, onClose, embedded =
         // Verificar que el pago quedó asociado
         try {
           const fresh = await getPedidoVenta(pedidoId);
-          const pagosList = Array.isArray(fresh?.pagos) ? fresh.pagos : (Array.isArray(fresh?.pagos_venta) ? fresh.pagos_venta : (Array.isArray(fresh?.payments) ? fresh.payments : []));
+          const pagosList = await pagosRegistrados(pedidoId);
           if (!pagosList || pagosList.length === 0) {
-            if (onSuccess) onSuccess(fresh);
+            exito(fresh);
             if (onClose) onClose();
             setLoading(false);
             return;
@@ -1174,16 +1281,16 @@ export default function PaymentByBank({ pedidoId, onSuccess, onClose, embedded =
         } catch (e) {
           console.warn('No se pudo verificar pago tras completar', e);
         }
-        if (onSuccess) onSuccess(data);
+        exito(data);
         toast.success('Pago registrado y pedido completado correctamente');
         if (onClose) onClose();
       }
     } catch (e: any) {
       console.error('Error registrando pago', e);
       if (e?.status === 409) setErrors('Error de inventario: conflicto al consumir stock reservado');
-      else if (e?.message) setErrors(String(e.message));
+      else if (e?.message) setErrors(textoError(e));
       else setErrors('Error registrando pago');
-      try { toast.error(e?.message || 'Error registrando pago'); } catch (err) { /* noop */ }
+      try { toast.error(textoError(e), { duration: 12000 }); } catch (err) { /* noop */ }
     } finally {
       setLoading(false);
     }
@@ -1411,18 +1518,13 @@ export default function PaymentByBank({ pedidoId, onSuccess, onClose, embedded =
             const fresh = await getPedidoVenta(pedidoId);
             console.log('🔍 PEDIDO FRESH (después de completar):', JSON.stringify(fresh, null, 2));
             // Buscar pagos en múltiples posibles campos
-            const pagosList = Array.isArray(fresh?.pagos) ? fresh.pagos :
-              (Array.isArray(fresh?.pagos_venta) ? fresh.pagos_venta :
-                (Array.isArray(fresh?.payments) ? fresh.payments :
-                  (Array.isArray(data?.pedido?.pagos) ? data.pedido.pagos :
-                    (Array.isArray(data?.pago) ? [data.pago] :
-                      (data?.pago ? [data.pago] : [])))));
+            const pagosList = await pagosRegistrados(pedidoId);
 
             console.log('🔍 PAGOS ENCONTRADOS:', pagosList?.length || 0, pagosList);
 
             // Si el backend reportó éxito y devolvió un pago, lo consideramos válido aun si el "fresh" falla
             if (pagosList.length === 0 && !data?.pago) {
-              if (onSuccess) onSuccess(fresh || data);
+              exito(fresh || data);
               if (onClose) onClose();
               setLoading(false);
               return;
@@ -1430,7 +1532,7 @@ export default function PaymentByBank({ pedidoId, onSuccess, onClose, embedded =
           } catch (e) {
             console.warn('No se pudo verificar pago tras completar (addAndComplete)', e);
           }
-          if (onSuccess) onSuccess(data);
+          exito(data);
           setShowSuccess(true);
           setTimeout(() => setShowSuccess(false), 1600);
           toast.success('Pago registrado y pedido completado');
@@ -1441,15 +1543,15 @@ export default function PaymentByBank({ pedidoId, onSuccess, onClose, embedded =
         }
       } catch (e: any) {
         console.error('Error en AddAndComplete', e);
-        setErrors(e?.message ?? 'Error registrando pago');
-        try { toast.error(e?.message || 'Error registrando pago'); } catch (err) { }
+        setErrors(textoError(e));
+        try { toast.error(textoError(e), { duration: 12000 }); } catch (err) { }
       } finally {
         setLoading(false);
       }
     } catch (e: any) {
       console.error('Error en AddAndComplete', e);
-      setErrors(e?.message ?? 'Error registrando pago');
-      try { toast.error(e?.message || 'Error registrando pago'); } catch (err) { }
+      setErrors(textoError(e));
+      try { toast.error(textoError(e), { duration: 12000 }); } catch (err) { }
       setLoading(false);
     }
   }
@@ -1587,314 +1689,200 @@ export default function PaymentByBank({ pedidoId, onSuccess, onClose, embedded =
     );
   }
 
+  // Estilo nuevo (maqueta aprobada maquetas/estilo-nuevo/panel-pago.html): arriba "← Volver al pedido", título y
+  // Pago único / Varios pagos; a la izquierda el formulario (tasa y equivalencia en una línea, y la lista de pagos
+  // en "Varios pagos"); a la derecha el resumen (total en $ y Bs una vez, Pagado, Falta pagar) con el botón.
+  // En teléfono el botón queda fijo abajo con lo que falta pagar. Mismos cálculos y la misma forma de guardar.
+  const tasaBs = (() => {
+    const bsEntry = Object.entries(symbolTasaMap).find(([s]) => isBsFamily(s));
+    if (bsEntry) return { sym: bsEntry[0], rate: bsEntry[1] };
+    if (tasa && isBsFamily(tasa.simbolo) && Number.isFinite(Number(tasa.monto))) return { sym: tasa.simbolo, rate: Number(tasa.monto) };
+    return null;
+  })();
+  const enBs = (v: number | null) => (v !== null && tasaBs && tasaBs.rate > 0 ? `${tasaBs.sym} ${(v * tasaBs.rate).toFixed(2)}` : null);
+  const equivalencia = (() => {
+    const m = Number(String(monto || '').replace(',', '.'));
+    const t = tasa && typeof tasa.monto === 'number' ? Number(tasa.monto) : (tasa && tasa.monto ? Number(String(tasa.monto).replace(',', '.')) : NaN);
+    if (!Number.isFinite(m) || !Number.isFinite(t) || t === 0) return null;
+    return m / t;
+  })();
+  const campo = 'mt-1 h-11 w-full rounded-[11px] border border-input bg-background px-3 text-sm outline-none focus:border-foreground disabled:opacity-60';
+  const etiqueta = 'block text-[12.5px] font-semibold text-foreground';
+  const faltaRojo = remaining !== null && remaining > 0.009;
+
+  const botones = (
+    <>
+      {/* Varios pagos: "Añadir" sigue visible mientras haya un monto escrito (aunque complete el total);
+          "Completar" aparece cuando la lista ya cubre el total y no queda nada escrito sin añadir */}
+      {paymentMode === 'multiple' && (hayMontoEscrito || restanteSinEscrito === null || restanteSinEscrito > 0.009) && (
+        <Button onClick={handleAddPayment} disabled={loading} variant="outline" className="h-11 w-full rounded-xl">
+          Añadir pago parcial
+        </Button>
+      )}
+      {paymentMode === 'multiple' && pedidoTotal !== null && restanteSinEscrito !== null && restanteSinEscrito <= 0.009 && !hayMontoEscrito ? (
+        <Button onClick={handleAddAndComplete} disabled={loading} className="h-12 w-full rounded-xl bg-foreground text-[15px] text-white hover:bg-black">
+          {loading ? 'Procesando...' : 'Completar pedido'}
+        </Button>
+      ) : paymentMode === 'single' ? (
+        <Button onClick={handleAddAndComplete} disabled={loading} className="h-12 w-full rounded-xl bg-foreground text-[15px] text-white hover:bg-black">
+          {loading ? 'Procesando...' : 'Pagar y completar'}
+        </Button>
+      ) : null}
+    </>
+  );
+
   return (
     <div className={embedded
-      ? "relative w-full flex flex-col bg-slate-50/50 rounded-lg border border-slate-200"
-      : `relative bg-white rounded-lg shadow-lg w-full max-w-4xl z-10 mx-auto max-h-[85vh] flex flex-col overflow-hidden transform transition-all duration-300 ${mounted ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-3'}`
+      ? "relative w-full flex flex-col"
+      : `relative bg-card rounded-2xl shadow-lg w-full max-w-4xl z-10 mx-auto max-h-[85vh] flex flex-col overflow-hidden transform transition-all duration-300 ${mounted ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-3'}`
     }>
-      <div className="flex justify-between items-start p-4 border-b">
-        <div>
-          <h3 className="text-lg font-semibold">Registrar pago y completar pedido</h3>
-          <div className="mt-2 flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setPaymentMode('single')}
-              className={`text-sm px-2 py-1 rounded ${paymentMode === 'single' ? 'bg-sky-600 text-white' : 'bg-gray-100 text-gray-700'}`}
-            >
-              Pago único
+      {/* Barra: volver, título y modo */}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-border px-4 py-3 sm:px-5">
+        <button type="button" onClick={() => { if (onClose) onClose(); }} className="whitespace-nowrap text-[13px] font-semibold text-foreground underline decoration-[#a8874a] underline-offset-[3px]">
+          ← Volver al pedido
+        </button>
+        <h3 className="order-3 w-full font-bell-mt text-[21px] font-normal sm:order-none sm:w-auto">Registrar pago</h3>
+        <div className="ml-auto inline-flex rounded-full border border-border bg-muted p-[3px]" role="tablist" aria-label="Modo de pago">
+          {([['single', 'Pago único'], ['multiple', 'Varios pagos']] as const).map(([m, t]) => (
+            <button key={m} type="button" role="tab" aria-selected={paymentMode === m} onClick={() => setPaymentMode(m)}
+              className={`whitespace-nowrap rounded-full px-3.5 py-1.5 text-[12.5px] font-semibold transition ${paymentMode === m ? 'bg-foreground text-white' : 'text-muted-foreground hover:text-foreground'}`}>
+              {t}
             </button>
-            <button
-              type="button"
-              onClick={() => setPaymentMode('multiple')}
-              className={`text-sm px-2 py-1 rounded ${paymentMode === 'multiple' ? 'bg-sky-600 text-white' : 'bg-gray-100 text-gray-700'}`}
-            >
-              Varios pagos
-            </button>
-            <div className="text-xs text-gray-500 ml-2">Modo: <strong className="text-gray-700">{paymentMode === 'single' ? 'Pago único' : 'Varios pagos'}</strong></div>
-          </div>
-          <div className="text-sm text-gray-600">Registra uno o varios pagos para este pedido y complétalo. Los pagos se conservarán en el historial del pedido.</div>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button variant="ghost" size="sm" onClick={() => { if (onClose) onClose(); }} title="Volver al pedido">
-            <X className="w-4 h-4" />
-          </Button>
+          ))}
         </div>
       </div>
 
-      {/* Mobile: botón para mostrar/ocultar el resumen lateral y ahorrar espacio */}
-      <div className="sm:hidden px-4 pb-3 border-b">
-        <button onClick={() => setShowAside(s => !s)} className="text-sm bg-gray-100 px-3 py-1 rounded">{showAside ? 'Ocultar resumen' : 'Mostrar resumen'}</button>
-      </div>
+      <div className={`${embedded ? 'p-4 sm:p-5' : 'p-4 sm:p-6'} overflow-y-auto flex-1 min-h-0`}>
+        <div className="grid grid-cols-[minmax(0,1fr)] items-start gap-4 lg:grid-cols-[minmax(0,1fr)_380px] lg:gap-5">
+          {/* Izquierda: formulario */}
+          <div className="rounded-2xl border border-border bg-card p-4 sm:p-5">
+            {borradorRecuperado && (
+              <div role="status" className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted px-3 py-2 text-sm text-foreground">
+                <span>Recuperamos lo que habías escrito para este pedido.</span>
+                <button type="button" onClick={descartarBorrador} className="min-h-9 rounded-md border border-input bg-card px-3 text-xs font-medium hover:bg-muted">Borrar y empezar de nuevo</button>
+              </div>
+            )}
+            {errors && <div className="mb-3 text-sm text-red-700">{errors}</div>}
 
-      <div className={`${embedded ? 'p-4' : 'p-4 sm:p-6'} overflow-y-auto flex-1 min-h-0`}>
-        {errors && <div className="mb-3 text-sm text-red-600">{errors}</div>}
-
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          {/* Left: formulario (ocupa 2 columnas en pantallas grandes) */}
-          <div className="lg:col-span-2">
-            <div className="mb-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label className="block text-sm font-medium">Banco</label>
-                <select
-                  className="mt-1 w-full border rounded px-2 py-2"
-                  value={selectedBancoId ?? ''}
-                  onChange={(e) => setSelectedBancoId(e.target.value ? Number(e.target.value) : null)}
-                  disabled={loading}
-                >
+                <label className={etiqueta}>Banco</label>
+                <select className={campo} value={selectedBancoId ?? ''} onChange={(e) => setSelectedBancoId(e.target.value ? Number(e.target.value) : null)} disabled={loading}>
                   <option value="">-- Selecciona banco --</option>
-                  {bancos.map((b) => (
-                    <option key={b.id} value={b.id}>{b.nombre}</option>
-                  ))}
+                  {bancos.map((b) => (<option key={b.id} value={b.id}>{b.nombre}</option>))}
                 </select>
                 {selectedBanco && selectedBanco.formas_pago && selectedBanco.formas_pago.length > 0 && (
-                  <div className="mt-2 text-xs text-gray-600">Formas definidas en banco: {selectedBanco.formas_pago.map(f => f.nombre).join(', ')}</div>
+                  <div className="mt-1 text-xs text-muted-foreground">Formas de este banco: {selectedBanco.formas_pago.map(f => f.nombre).join(', ')}</div>
                 )}
               </div>
-
               <div>
-                <label className="block text-sm font-medium">Forma de pago</label>
-                <select
-                  className="mt-1 w-full border rounded px-2 py-2"
-                  value={selectedFormaId ?? ''}
-                  onChange={(e) => setSelectedFormaId(e.target.value ? Number(e.target.value) : null)}
-                  disabled={loading}
-                >
+                <label className={etiqueta}>Forma de pago</label>
+                <select className={campo} value={selectedFormaId ?? ''} onChange={(e) => setSelectedFormaId(e.target.value ? Number(e.target.value) : null)} disabled={loading}>
                   <option value="">-- Selecciona forma --</option>
-                  {availableFormas.map((f) => (
-                    <option key={f.id} value={f.id}>{f.nombre}</option>
-                  ))}
+                  {availableFormas.map((f) => (<option key={f.id} value={f.id}>{f.nombre}</option>))}
                 </select>
                 {selectedForma && selectedForma.detalles && (
-                  <div className="mt-2 p-2 bg-gray-50 rounded text-sm text-gray-700">
+                  <div className="mt-2 rounded-lg bg-muted p-2 text-xs text-foreground">
                     {selectedForma.detalles.numero_cuenta && <div><strong>Cuenta:</strong> {selectedForma.detalles.numero_cuenta}</div>}
                     {selectedForma.detalles.numero_telefono && <div><strong>Teléfono:</strong> {selectedForma.detalles.numero_telefono}</div>}
                     {selectedForma.detalles.documento && <div><strong>Documento:</strong> {selectedForma.detalles.documento}</div>}
-                    {selectedForma.detalles.instrucciones && <div className="mt-1 text-xs text-gray-600">{selectedForma.detalles.instrucciones}</div>}
+                    {selectedForma.detalles.instrucciones && <div className="mt-1 text-muted-foreground">{selectedForma.detalles.instrucciones}</div>}
                   </div>
                 )}
               </div>
             </div>
 
-            <div className="mb-4 grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
-              <div className="sm:col-span-1">
-                <label className="block text-sm font-medium">Monto</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  className="mt-1 w-full border rounded px-2 py-2"
-                  value={monto}
-                  onChange={(e) => setMonto(e.target.value)}
-                  disabled={loading}
-                  placeholder="0.00"
-                />
+            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)_minmax(0,1fr)]">
+              <div>
+                <label className={etiqueta}>Monto{tasa?.simbolo ? ` (${tasa.simbolo})` : ''}</label>
+                <input type="number" step="0.01" className={campo} value={monto} onChange={(e) => setMonto(e.target.value)} disabled={loading} placeholder="0.00" />
               </div>
-
-              <div className="sm:col-span-1">
-                <label className="block text-sm font-medium">Referencia {(() => {
+              <div>
+                <label className={etiqueta}>Referencia {(() => {
                   const f = availableFormas.find((f) => f.id === selectedFormaId);
                   const nombre = (f?.nombre || '').toLowerCase();
                   const isEf = nombre.includes('efect') || nombre.includes('efectivo');
-                  return isEf ? <span className="text-sm text-gray-500">(opcional para efectivo)</span> : <span className="text-sm text-red-600">(requerida)</span>;
+                  return isEf ? <span className="font-normal text-muted-foreground">(opcional para efectivo)</span> : <span className="font-medium text-red-700">(requerida)</span>;
                 })()}</label>
-                <input
-                  type="text"
-                  className="mt-1 w-full border rounded px-2 py-2"
-                  value={referencia}
-                  onChange={(e) => setReferencia(e.target.value)}
-                  disabled={loading}
-                />
+                <input type="text" className={campo} value={referencia} onChange={(e) => setReferencia(e.target.value)} disabled={loading} placeholder="Nº de la operación" />
               </div>
-
-              <div className="sm:col-span-1">
-                <label className="block text-sm font-medium">Fecha de transacción</label>
-                <input
-                  type="date"
-                  className="mt-1 w-full border rounded px-2 py-2"
-                  value={fecha}
-                  onChange={(e) => setFecha(e.target.value)}
-                  disabled={loading}
-                />
-
+              <div>
+                <label className={etiqueta}>Fecha</label>
+                <input type="date" className={campo} value={fecha} onChange={(e) => setFecha(e.target.value)} disabled={loading} />
               </div>
             </div>
 
-            <div className="mb-4 p-3 bg-gray-50 rounded text-sm text-gray-700 border shadow-sm transition-all duration-300 ease-out">
-              <div className="flex items-center justify-between">
-                <div>
-                  <div className="text-xs text-gray-500">Tasa</div>
-                  <div className="text-base font-medium">{tasa?.simbolo ?? resolvedMoneda ?? '—'} — {tasa?.monto ?? '—'}</div>
-                </div>
-                {converted && <div className="text-sm text-gray-600">Aproximado: <strong>{converted}</strong></div>}
-              </div>
-
-
-              <div className="mt-3 p-3 bg-white rounded-lg border">
-                <div className="text-xs text-gray-500">Equivalencia (monto / tasa)</div>
-                <div className="mt-1 text-2xl font-bold text-sky-700">
-                  {(() => {
-                    const m = Number(String(monto || '').replace(',', '.'));
-                    const t = tasa && typeof tasa.monto === 'number' ? Number(tasa.monto) : (tasa && tasa.monto ? Number(String(tasa.monto).replace(',', '.')) : NaN);
-                    if (!Number.isFinite(m) || !Number.isFinite(t) || t === 0) return '—';
-                    const eq = m / t;
-                    return `${(eq).toFixed(2)}`;
-                  })()}
-                </div>
-                <div className="mt-1 text-xs text-gray-400">Este valor se usará para validar contra el total del pedido.</div>
-              </div>
-
-
+            {/* Tasa y equivalencia en una línea */}
+            <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-dashed border-border pt-3 text-[13px] text-muted-foreground">
+              <span>Tasa <b className="text-foreground">{tasa?.simbolo ?? resolvedMoneda ?? '—'} {tasa?.monto ?? '—'}</b></span>
+              <span>→ equivale a <b className="text-foreground">{equivalencia !== null ? `$${equivalencia.toFixed(2)}` : '—'}</b></span>
+              <span className="text-xs">Se usa para revisar que cubra el total.</span>
             </div>
 
-
-          </div>
-
-          {/* Right: resumen / lista de pagos */}
-          <aside className={`${showAside ? 'block' : 'hidden'} lg:block lg:col-span-1`}>
-            {pedidoTotal !== null && (
-              <div className="mb-4 p-4 bg-gray-50 rounded border">
-                <div className="text-sm text-gray-600">Total pedido</div>
-                <div className="flex flex-wrap items-baseline gap-x-4 mt-1">
-                  <div className="text-2xl font-semibold text-gray-900">${pedidoTotal.toFixed(2)}</div>
-                  {(() => {
-                    let rate = 0;
-                    let sym = '';
-                    const bsEntry = Object.entries(symbolTasaMap).find(([s]) => isBsFamily(s));
-                    if (bsEntry) {
-                      sym = bsEntry[0];
-                      rate = bsEntry[1];
-                    } else if (tasa && isBsFamily(tasa.simbolo) && Number.isFinite(Number(tasa.monto))) {
-                      sym = tasa.simbolo;
-                      rate = Number(tasa.monto);
-                    }
-
-                    if (rate > 0) {
-                      return <div className="text-xl text-gray-600 font-medium">{sym} {(pedidoTotal * rate).toFixed(2)}</div>;
-                    }
-                    return null;
-                  })()}
-                </div>
-                {/** Mostrar conversiones para Total */}
-                {renderConversions(pedidoTotal)}
-
-                {pedidoResumen && (
-                  <div className="mt-3 space-y-1 text-xs text-gray-600">
-                    <div className="flex justify-between">
-                      <span>Subtotal</span>
-                      <span>${pedidoResumen.base.toFixed(2)}</span>
-                    </div>
-                    {pedidoResumen.descuentos > 0 && (
-                      <div className="flex justify-between text-red-500">
-                        <span>Descuentos</span>
-                        <span>- ${pedidoResumen.descuentos.toFixed(2)}</span>
-                      </div>
-                    )}
-                    {pedidoResumen.recargos > 0 && (
-                      <div className="flex justify-between text-rose-600">
-                        <span>Recargos</span>
-                        <span>+ ${pedidoResumen.recargos.toFixed(2)}</span>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {pedidoAjustes.length > 0 && (
-                  <div className="mt-3 space-y-1 text-xs text-gray-500">
-                    {pedidoAjustes.map((ajuste, idx) => (
-                      <div key={ajuste.id ?? `ajuste-${idx}`} className="flex justify-between gap-3">
-                        <span className="flex-1 truncate">
-                          {`${(ajuste.tipo || '').toString().toLowerCase() === 'recargo' ? 'Recargo' : 'Descuento'} · ${ajuste.modo === 'monto' ? '$' : '%'}${roundMoney(Number(ajuste.valor ?? 0)).toFixed(ajuste.modo === 'monto' ? 2 : 0)} — ${ajuste.motivo || 'Sin motivo'}`}
-                        </span>
-                        {Number.isFinite(Number(ajuste.monto_aplicado)) && (
-                          <span>${roundMoney(Number(ajuste.monto_aplicado)).toFixed(2)}</span>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                <div className="mt-4 text-sm text-gray-600">Pagado (equiv.)</div>
-                <div className="text-lg font-medium text-sky-600 mt-1">{paymentsEquivalenciaSum.toFixed(2)}</div>
-                {/** Mostrar conversiones para Pagado (equiv.) */}
-                {renderConversions(paymentsEquivalenciaSum)}
-
-
-
-                <div className="mt-3 text-sm text-gray-600">Restante</div>
-                <div className="flex flex-wrap items-baseline gap-x-4 mt-1">
-                  <div className={`text-lg font-semibold ${remaining !== null && remaining > 0 ? 'text-rose-600' : 'text-emerald-600'} ${remaining !== null && remaining > 0.009 ? 'animate-pulse' : ''}`}>
-                    ${remaining !== null ? remaining.toFixed(2) : '—'}
-                  </div>
-                  {(() => {
-                    if (remaining === null) return null;
-                    let rate = 0;
-                    let sym = '';
-                    const bsEntry = Object.entries(symbolTasaMap).find(([s]) => isBsFamily(s));
-                    if (bsEntry) {
-                      sym = bsEntry[0];
-                      rate = bsEntry[1];
-                    } else if (tasa && isBsFamily(tasa.simbolo) && Number.isFinite(Number(tasa.monto))) {
-                      sym = tasa.simbolo;
-                      rate = Number(tasa.monto);
-                    }
-
-                    if (rate > 0) {
-                      return <div className="text-base text-gray-600 font-medium">{sym} {(remaining * rate).toFixed(2)}</div>;
-                    }
-                    return null;
-                  })()}
-                </div>
-                {/** Mostrar conversiones para Restante */}
-                {renderConversions(remaining)}
-
-                {amountToPayInCurrency !== null && (
-                  <div className="mt-3 text-sm text-gray-700">A pagar en <strong>{tasa?.simbolo ?? resolvedMoneda}</strong>: <span className="font-medium">{amountToPayInCurrency.toFixed(2)}</span></div>
-                )}
-                {bankCurrencyAmount !== null && bankTasa && (
-                  <div className="mt-2 text-sm text-gray-600">Referencia en <strong>{bankTasa.simbolo ?? resolvedMoneda ?? ''}</strong>: <span className="font-medium">{bankCurrencyAmount.toFixed(2)}</span></div>
-                )}
-              </div>
-            )}
-
+            {/* Varios pagos: lista de pagos agregados */}
             {(paymentMode === 'multiple' || payments.length > 0) && (
-              <div className="mb-4 p-2 bg-white border rounded shadow-sm max-h-[28vh] lg:max-h-[44vh] overflow-auto">
-                <div className="font-medium">Pagos ({payments.length}):</div>
-                <ul className="mt-2 space-y-2 text-sm">
+              <div className="mt-4 border-t border-border pt-3">
+                <p className="mb-1 text-[11px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">Pagos agregados ({payments.length})</p>
+                {payments.length === 0 && <p className="text-sm text-muted-foreground">Todavía no hay pagos. Llena el formulario y toca “Añadir pago parcial”.</p>}
+                <ul className="divide-y divide-border">
                   {(showAllPayments ? payments : payments.slice(0, 4)).map((p, i) => (
-                    <li key={i} className="flex items-start justify-between bg-gray-50 p-2 rounded">
-                      <div className="flex-1">
-                        <div className="flex items-center gap-2">
-                          <div className="font-medium">{p.monto.toFixed ? p.monto.toFixed(2) : Number(p.monto).toFixed(2)}</div>
-                          {p.existing && <span className="text-xs bg-gray-200 text-gray-700 px-2 py-0.5 rounded">existente</span>}
-                          {!p.existing && <span className="text-xs bg-sky-100 text-sky-700 px-2 py-0.5 rounded">nuevo</span>}
+                    <li key={i} className="flex items-start justify-between gap-3 py-2.5 text-sm">
+                      <div className="min-w-0">
+                        <div className="font-semibold">
+                          {p.forma_nombre ? `${p.forma_nombre}` : 'Pago'}{p.banco_nombre ? ` · ${p.banco_nombre}` : ''}
+                          {p.existing && <span className="ml-2 rounded-full border border-border px-2 py-0.5 text-[11px] font-normal text-muted-foreground">existente</span>}
                         </div>
-                        <div className="text-xs text-gray-500">{p.forma_nombre ? `${p.forma_nombre}` : ''}{p.banco_nombre ? ` — ${p.banco_nombre}` : ''}</div>
-                        <div className="text-xs text-gray-500">Equiv.: {p.equivalencia !== null && p.equivalencia !== undefined ? p.equivalencia.toFixed(2) : '—'} {resolvedMoneda ?? ''}</div>
-                        {p.referencia && <div className="text-xs text-gray-500">ref: {p.referencia}</div>}
+                        <div className="text-xs text-muted-foreground">{p.referencia ? `Ref. ${p.referencia}` : ''}</div>
                       </div>
-                      <div className="ml-3 flex flex-col items-end gap-2">
-                        <button className="text-sm text-rose-600 hover:underline" onClick={() => deletePayment(i)}>Eliminar</button>
+                      <div className="shrink-0 text-right">
+                        <div className="font-semibold tabular-nums">{p.equivalencia !== null && p.equivalencia !== undefined ? `$${p.equivalencia.toFixed(2)}` : '—'}</div>
+                        <div className="text-xs text-muted-foreground tabular-nums">{p.monto.toFixed ? p.monto.toFixed(2) : Number(p.monto).toFixed(2)} · <button className="text-red-700 underline-offset-2 hover:underline" onClick={() => deletePayment(i)}>Quitar</button></div>
                       </div>
                     </li>
                   ))}
                 </ul>
                 {payments.length > 4 && (
-                  <div className="mt-2 text-center">
-                    <button className="text-sm text-sky-600 hover:underline" onClick={() => setShowAllPayments(s => !s)}>{showAllPayments ? 'Ver menos' : `Ver todos (${payments.length})`}</button>
-                  </div>
+                  <button className="mt-1 text-sm text-foreground underline decoration-[#a8874a] underline-offset-[3px]" onClick={() => setShowAllPayments(s => !s)}>{showAllPayments ? 'Ver menos' : `Ver todos (${payments.length})`}</button>
                 )}
               </div>
             )}
+          </div>
 
-
-          </aside>
+          {/* Derecha: resumen */}
+          {pedidoTotal !== null && (
+            <aside className="flex flex-col gap-3 rounded-2xl border border-border bg-card p-4 sm:p-5 lg:sticky lg:top-0">
+              <p className="text-[10.5px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">Total del pedido</p>
+              <div className="flex flex-wrap items-baseline gap-x-3">
+                <span className="font-bell-mt text-[38px] leading-none">${pedidoTotal.toFixed(2)}</span>
+                {enBs(pedidoTotal) && <span className="text-[15px] text-muted-foreground">{enBs(pedidoTotal)}</span>}
+              </div>
+              {pedidoResumen && (pedidoResumen.descuentos > 0 || pedidoResumen.recargos > 0) && (
+                <div className="space-y-0.5 text-xs text-muted-foreground">
+                  <div className="flex justify-between"><span>Subtotal</span><span>${pedidoResumen.base.toFixed(2)}</span></div>
+                  {pedidoResumen.descuentos > 0 && <div className="flex justify-between"><span>Descuentos</span><span>- ${pedidoResumen.descuentos.toFixed(2)}</span></div>}
+                  {pedidoResumen.recargos > 0 && <div className="flex justify-between"><span>Recargos</span><span>+ ${pedidoResumen.recargos.toFixed(2)}</span></div>}
+                </div>
+              )}
+              <div className="flex justify-between border-t border-border pt-2.5 text-sm">
+                <span>Pagado</span><b className="tabular-nums">${paymentsEquivalenciaSum.toFixed(2)}</b>
+              </div>
+              <div className="flex items-start justify-between border-t border-border pt-2.5 text-sm">
+                <span>Falta pagar{remaining !== null && enBs(remaining) && <small className="block text-[11.5px] text-muted-foreground">{enBs(remaining)}</small>}</span>
+                <b className={`text-lg tabular-nums ${faltaRojo ? 'text-red-700' : 'text-green-700'}`}>${remaining !== null ? remaining.toFixed(2) : '—'}</b>
+              </div>
+              {bankCurrencyAmount !== null && bankTasa && !isBsFamily(bankTasa.simbolo) && (
+                <p className="text-xs text-muted-foreground">En la moneda del banco ({bankTasa.simbolo}): <b className="text-foreground">{bankCurrencyAmount.toFixed(2)}</b></p>
+              )}
+              <div className="mt-1 hidden flex-col gap-2 lg:flex">{botones}</div>
+              <p className="hidden text-center text-[11.5px] text-muted-foreground lg:block">Al pagar, el pedido queda Completado y se descuenta el inventario.</p>
+            </aside>
+          )}
         </div>
-
-
 
         {showSuccess && (
           <div className="pointer-events-none fixed inset-0 flex items-center justify-center z-50">
             <div className="bg-white/90 p-6 rounded-full shadow-lg flex items-center justify-center animate-pulse">
-              <svg className="w-16 h-16 text-blue-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
+              <svg className="w-16 h-16 text-green-700" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
                 <path d="M20 6L9 17l-5-5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
               </svg>
             </div>
@@ -1904,54 +1892,25 @@ export default function PaymentByBank({ pedidoId, onSuccess, onClose, embedded =
         {/* Loading Overlay */}
         {loading && (
           <div className="absolute inset-0 z-50 bg-white/80 backdrop-blur-sm flex flex-col items-center justify-center transition-all duration-500 animate-in fade-in">
-            <div className="bg-white p-8 rounded-2xl shadow-2xl flex flex-col items-center border border-slate-100 scale-100 animate-in zoom-in-95 duration-300">
-              <div className="relative">
-                <div className="absolute inset-0 bg-gradient-to-tr from-sky-400 to-emerald-400 rounded-full blur-lg opacity-40 animate-pulse"></div>
-                <div className="relative bg-white rounded-full p-4 shadow-sm border border-slate-100">
-                  <Loader2 className="w-10 h-10 text-sky-600 animate-spin" />
-                </div>
-              </div>
-              <div className="mt-6 text-xl font-semibold text-slate-800">Procesando pago</div>
-              <div className="mt-2 text-sm text-slate-500 flex flex-col items-center gap-1">
+            <div className="bg-card p-8 rounded-2xl shadow-2xl flex flex-col items-center border border-border scale-100 animate-in zoom-in-95 duration-300">
+              <Loader2 className="w-10 h-10 text-foreground animate-spin" />
+              <div className="mt-6 font-bell-mt text-xl">Procesando pago</div>
+              <div className="mt-2 text-sm text-muted-foreground flex flex-col items-center gap-1">
                 <span>Verificando información y completando el pedido...</span>
-                <span className="text-xs text-slate-400">Esto puede tomar unos segundos</span>
-              </div>
-              {/* Steps indicator simulado para dar feedback visual */}
-              <div className="mt-6 flex gap-2">
-                <div className="w-2 h-2 rounded-full bg-sky-600 animate-bounce [animation-delay:-0.3s]"></div>
-                <div className="w-2 h-2 rounded-full bg-sky-600 animate-bounce [animation-delay:-0.15s]"></div>
-                <div className="w-2 h-2 rounded-full bg-sky-600 animate-bounce"></div>
+                <span className="text-xs">Esto puede tomar unos segundos</span>
               </div>
             </div>
           </div>
         )}
-
       </div>
 
-      <div className="p-4 border-t bg-gray-50 flex flex-col sm:flex-row gap-2 items-stretch z-20">
-        <div className="flex-1 flex gap-2">
-          {paymentMode === 'multiple' && (remaining === null || remaining > 0.009) && (
-            <Button
-              onClick={handleAddPayment}
-              disabled={loading}
-              variant="outline"
-              className="flex-1 border-slate-300"
-            >
-              Añadir pago parcial
-            </Button>
-          )}
-
-          {/* Quick flows */}
-          {paymentMode === 'multiple' && pedidoTotal !== null && remaining !== null && remaining <= 0.009 ? (
-            <Button onClick={handleAddAndComplete} disabled={loading} className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm">
-              {loading ? 'Procesando...' : 'Completar pedido'}
-            </Button>
-          ) : paymentMode === 'single' ? (
-            <Button onClick={handleAddAndComplete} disabled={loading} className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm">
-              {loading ? 'Procesando...' : 'Pagar y completar'}
-            </Button>
-          ) : null}
+      {/* Teléfono y tablet: lo que falta pagar y el botón, fijos abajo */}
+      <div className="sticky bottom-0 z-20 border-t border-border bg-card px-4 pb-[calc(12px+env(safe-area-inset-bottom))] pt-2.5 lg:hidden">
+        <div className="mb-2 flex justify-between text-[13px]">
+          <span>Falta pagar</span>
+          <b className={faltaRojo ? 'text-red-700' : 'text-green-700'}>${remaining !== null ? remaining.toFixed(2) : '—'}{remaining !== null && enBs(remaining) ? ` · ${enBs(remaining)}` : ''}</b>
         </div>
+        <div className="flex flex-col gap-2">{botones}</div>
       </div>
     </div>
   );

@@ -5,6 +5,7 @@ import { Input } from '@/components/ui/input';
 import {
   getCategorias,
   getClientesTopResumen,
+  getCierreDiario,
   getFormulas,
   getOrdenesProduccionResumen,
   getEntradasEsencias,
@@ -13,11 +14,19 @@ import {
   getProductos,
   getVentasPorMetodoMoneda,
   getVentasPorPresentacion,
+  getReporteEntregas,
 } from '@/integrations/api';
-import { useEffect, useMemo, useState } from 'react';
-import { Loader2, TicketPercent } from 'lucide-react';
-import { Link, useLocation } from 'react-router-dom';
+import type { ReporteResumen } from '@/integrations/api';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Loader2 } from 'lucide-react';
+import { Link, Navigate, useLocation } from 'react-router-dom';
+import { useAuth } from '@/hooks/use-auth';
+import { usePermissions } from '@/hooks/use-permissions';
+import { esAdmin } from '@/components/ModuleProtectedRoute';
 import { ResponsiveContainer, BarChart, Bar, CartesianGrid, XAxis, YAxis, Tooltip as RechartsTooltip, Legend } from 'recharts';
+import RecomprasReport from '@/components/RecomprasReport';
+import ComparativoReport from '@/components/ComparativoReport';
+import RentabilidadReport from '@/components/RentabilidadReport';
 
 type ReportSlug =
   | 'resumen-general'
@@ -32,12 +41,14 @@ type ReportSlug =
   | 'compras'
   | 'rentabilidad'
   | 'ticket-promedio'
-  | 'historial-produccion';
+  | 'cierre-diario'
+  | 'historial-produccion'
+  | 'entregas';
 
-type DataKey = 'pedidos' | 'productos' | 'pedidosTodos' | 'categorias' | 'formulasAll' | 'produccionResumen' | 'ventasMetodo' | 'clientesResumen' | 'presentaciones';
+type DataKey = 'pedidos' | 'productos' | 'pedidosTodos' | 'categorias' | 'formulasAll' | 'produccionResumen' | 'ventasMetodo' | 'clientesResumen' | 'presentaciones' | 'cierre';
 
 const REPORT_OPTIONS: { slug: ReportSlug; title: string; description: string }[] = [
-  { slug: 'resumen-general', title: 'Resumen general', description: 'KPIs principales de operacion y ventas' },
+  { slug: 'resumen-general', title: 'Cómo vamos', description: 'Este mes contra el anterior (o los meses que elijas): ventas, perfumes, presentaciones y crecimiento' },
   { slug: 'ventas-periodo', title: 'Ventas por periodo', description: 'Comparativo de ventas por mes' },
   { slug: 'ventas-metodo', title: 'Ventas por metodo', description: 'Distribucion por forma de pago' },
   { slug: 'ventas-presentacion', title: 'Ventas por presentacion', description: 'Unidades vendidas por ml reportado' },
@@ -46,16 +57,26 @@ const REPORT_OPTIONS: { slug: ReportSlug; title: string; description: string }[]
   { slug: 'rotacion-inventario', title: 'Rotación de inventario', description: 'Tiempo sin venta por producto, identifica stock muerto' },
   { slug: 'historial-produccion', title: 'Historial de producción', description: 'Cuántas veces se añadió esencia a cada producto terminado' },
   { slug: 'pedidos-estado', title: 'Pedidos por estado', description: 'Completados, cancelados y pendientes' },
-  { slug: 'clientes', title: 'Clientes frecuentes', description: 'Clientes con mayor recurrencia de compra' },
+  { slug: 'clientes', title: 'Clientes y recompras', description: 'Porcentaje de recompra, clientes nuevos y quiénes más compran' },
   { slug: 'compras', title: 'Compras y reposicion', description: 'Indicadores para planificar compras' },
   { slug: 'rentabilidad', title: 'Rentabilidad', description: 'Margen estimado por ventas y costos' },
   { slug: 'ticket-promedio', title: 'Ticket promedio', description: 'Monto promedio por pedido completado' },
+  { slug: 'cierre-diario', title: 'Cierre diario', description: 'Ventas, ajustes y presentaciones del día' },
+  { slug: 'entregas', title: 'Entregas y ciudades', description: 'Cómo reciben sus pedidos y desde dónde nos compran' },
 ];
+
+// Reportes calculados en esta pantalla que excluyen las regalías (avisan cuántas hubo)
+const REPORTES_CON_REGALIAS = new Set<ReportSlug>(['ventas-periodo', 'productos-favoritos', 'ticket-promedio', 'compras']);
+const REPORTES_RESUMEN = new Set<ReportSlug>(['ventas-periodo', 'productos-favoritos', 'pedidos-estado', 'compras', 'ticket-promedio']);
+
+function esReporteResumen(reporte: ReportSlug): reporte is ReporteResumen {
+  return REPORTES_RESUMEN.has(reporte);
+}
 
 const COMPLETED_STATES = new Set(['completado', 'completa', 'completada', 'finalizado', 'finalizada', 'entregado', 'pagado', 'terminado']);
 
 const REPORT_REQUIREMENTS: Record<ReportSlug, DataKey[]> = {
-  'resumen-general': ['pedidos', 'productos'],
+  'resumen-general': [],
   'ventas-periodo': ['pedidos'],
   'ventas-metodo': ['ventasMetodo'],
    'ventas-presentacion': ['presentaciones'],
@@ -64,10 +85,12 @@ const REPORT_REQUIREMENTS: Record<ReportSlug, DataKey[]> = {
   'rotacion-inventario': ['productos', 'pedidosTodos', 'categorias', 'formulasAll'],
   'historial-produccion': ['produccionResumen'],
   'pedidos-estado': ['pedidos'],
-  clientes: ['clientesResumen'],
+  clientes: [],
   compras: ['pedidos', 'productos'],
-  rentabilidad: ['pedidos', 'productos'],
+  rentabilidad: [],
   'ticket-promedio': ['pedidos'],
+  'cierre-diario': ['cierre'],
+  entregas: [],
 };
 
 const DATA_LABELS: Record<DataKey, string> = {
@@ -80,10 +103,10 @@ const DATA_LABELS: Record<DataKey, string> = {
   ventasMetodo: 'ventas por metodo',
   clientesResumen: 'clientes top',
   presentaciones: 'ventas por presentacion',
+  cierre: 'cierre diario',
 };
 
 const DATE_FILTER_REPORTS = new Set<ReportSlug>([
-  'resumen-general',
   'ventas-periodo',
   'ventas-metodo',
   'ventas-presentacion',
@@ -93,6 +116,7 @@ const DATE_FILTER_REPORTS = new Set<ReportSlug>([
   'compras',
   'rentabilidad',
   'ticket-promedio',
+  'entregas',
 ]);
 
 const MONTH_SHORT_LABELS = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
@@ -143,26 +167,127 @@ function getBaseProductName(name: string): string {
   return String(name || '').split(/presentaci[oó]n/i)[0].trim() || String(name || 'Producto sin nombre');
 }
 
+function getTodayDateValue() {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Caracas',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date());
+  const partValue = (type: string) => parts.find((part) => part.type === type)?.value || '';
+  return `${partValue('year')}-${partValue('month')}-${partValue('day')}`;
+}
+
+function formatCloseUsd(value: number | null | undefined) {
+  if (value == null || !Number.isFinite(Number(value))) return 'No disponible';
+  return `$${Number(value).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function formatCloseBs(value: number | null | undefined) {
+  if (value == null || !Number.isFinite(Number(value))) return 'No disponible';
+  return `Bs ${Number(value).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
 function getReportSlug(pathname: string): ReportSlug {
   if (pathname === '/reportes' || pathname === '/reportes/') return 'resumen-general';
   const value = pathname.split('/')[2] as ReportSlug | undefined;
   return REPORT_OPTIONS.some((item) => item.slug === value) ? (value as ReportSlug) : 'resumen-general';
 }
 
+// Permiso de cada reporte: "rep_" + slug con guiones bajos (ver backend MODULOS, grupo Reportes)
+const claveReporte = (slug: ReportSlug) => `rep_${slug.replace(/-/g, '_')}`;
+
+// Muestra solo los reportes que el usuario tiene permitidos (el admin ve todos)
 export default function Reportes() {
   const location = useLocation();
+  const { token, userId } = useAuth();
+  const { hasPermission, loadUserPermissions } = usePermissions();
+  const [listo, setListo] = useState(false);
+  const admin = esAdmin(token);
+  // Pedir los permisos al abrir (los guardados pueden estar viejos)
+  useEffect(() => {
+    let activo = true;
+    (async () => {
+      if (userId && !admin) {
+        try { await loadUserPermissions(userId); } catch { /* sin permisos */ }
+      }
+      if (activo) setListo(true);
+    })();
+    return () => { activo = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userId, admin]);
+  const permitidos = new Set(REPORT_OPTIONS.filter((r) => admin || hasPermission(claveReporte(r.slug))).map((r) => r.slug));
+  const pedido = getReportSlug(location.pathname);
+
+  if (!permitidos.has(pedido)) {
+    if (!listo) {
+      return <Layout><div className="p-6 text-sm text-muted-foreground">Cargando…</div></Layout>;
+    }
+    const primero = REPORT_OPTIONS.find((r) => permitidos.has(r.slug));
+    const enInicio = location.pathname === '/reportes' || location.pathname === '/reportes/';
+    // Al entrar a "Reportes" sin permiso para "Cómo vamos", abrir el primero que sí puede ver
+    if (primero && enInicio) {
+      const destino = primero.slug === 'resumen-general' ? '/reportes' : `/reportes/${primero.slug}`;
+      return <Navigate to={destino} replace />;
+    }
+    return (
+      <Layout>
+        <div className="flex min-h-[60vh] flex-col items-center justify-center gap-3 p-6 text-center">
+          <p className="text-base font-medium text-foreground">No tienes acceso a este reporte</p>
+          <p className="text-sm text-muted-foreground">Pídele a un administrador que te dé permiso.</p>
+          {primero && (
+            <Link to={`/reportes/${primero.slug}`} className="mt-2 rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground">
+              Ver mis reportes
+            </Link>
+          )}
+        </div>
+      </Layout>
+    );
+  }
+
+  return <ReportesContenido permitidos={permitidos} />;
+}
+
+function ReportesContenido({ permitidos }: { permitidos: Set<ReportSlug> }) {
+  const location = useLocation();
   const selectedReport = getReportSlug(location.pathname);
+  // Al tocar un reporte de la lista, bajar hasta donde empieza (en el teléfono la lista es larga)
+  const reporteRef = useRef<HTMLDivElement>(null);
+  // Teléfono: el menú de reportes es una fila que se desliza; la opción elegida queda a la vista
+  const menuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const menu = menuRef.current;
+    const el = menu?.querySelector<HTMLElement>("[data-activo]");
+    if (!menu || !el || menu.scrollWidth <= menu.clientWidth) return;
+    menu.scrollTo({ left: el.offsetLeft - menu.clientWidth / 2 + el.offsetWidth / 2, behavior: "smooth" });
+  }, [selectedReport]);
+  useEffect(() => {
+    if (!(location.state as { irAlReporte?: boolean } | null)?.irAlReporte) return;
+    const id = window.setTimeout(() => {
+      const el = reporteRef.current;
+      if (!el) return;
+      const top = el.getBoundingClientRect().top;
+      // Solo si el inicio del reporte no se ve (debajo de la barra de arriba y en la parte visible)
+      if (top < 56 || top > window.innerHeight * 0.6) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 50);
+    return () => window.clearTimeout(id);
+  }, [location.key]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const [loadingInfo, setLoadingInfo] = useState({ active: true, progress: 0, message: 'Preparando reporte...', etaSeconds: 0 });
   const [pedidos, setPedidos] = useState<any[]>([]);
+  const [pedidosError, setPedidosError] = useState('');
   const [pedidosTodos, setPedidosTodos] = useState<any[]>([]);
   const [categorias, setCategorias] = useState<any[]>([]);
   const [formulasAll, setFormulasAll] = useState<any[]>([]);
   const [productos, setProductos] = useState<any[]>([]);
   const [ventasMetodo, setVentasMetodo] = useState<any[]>([]);
   const [presentaciones, setPresentaciones] = useState<any[]>([]);
+  const [reporteEntregas, setReporteEntregas] = useState<any>(null);
   const [clientesResumen, setClientesResumen] = useState<any[]>([]);
   const [produccionResumen, setProduccionResumen] = useState<any[]>([]);
+  const [fechaCierre, setFechaCierre] = useState(getTodayDateValue);
+  const [cierreDiario, setCierreDiario] = useState<any>(null);
+  const [cierreError, setCierreError] = useState('');
   const [fechaInicio, setFechaInicio] = useState(() => {
     const now = new Date();
     return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
@@ -198,7 +323,31 @@ export default function Reportes() {
     presentaciones: false,
     clientesResumen: false,
     produccionResumen: false,
+    cierre: false,
   });
+
+  useEffect(() => {
+    if (selectedReport !== 'cierre-diario') return;
+    let cancelled = false;
+    const loadDailyClose = async () => {
+      setLoadingInfo({ active: true, progress: 0, message: 'Cargando cierre diario...', etaSeconds: 0 });
+      setCierreError('');
+      try {
+        const result = await getCierreDiario(fechaCierre);
+        if (!cancelled) setCierreDiario(result);
+      } catch (error) {
+        if (!cancelled) {
+          setCierreDiario(null);
+          setCierreError(error instanceof Error ? error.message : 'No se pudo cargar el cierre diario.');
+        }
+      } finally {
+        if (!cancelled) setLoadingInfo({ active: false, progress: 100, message: 'Cierre diario listo', etaSeconds: 0 });
+      }
+    };
+
+    void loadDailyClose();
+    return () => { cancelled = true; };
+  }, [selectedReport, fechaCierre]);
 
   useEffect(() => {
     if (selectedReport !== 'ventas-metodo') return;
@@ -212,6 +361,27 @@ export default function Reportes() {
         setVentasMetodo(Array.isArray(res) ? res : (res?.data || []));
       } catch (error) {
         if (!cancelled) setVentasMetodo([]);
+      } finally {
+        if (!cancelled) setLoadingInfo({ active: false, progress: 100, message: 'Reporte listo', etaSeconds: 0 });
+      }
+    };
+
+    run();
+    return () => { cancelled = true; };
+  }, [selectedReport, fechaInicio, fechaFin]);
+
+  // Reporte de entregas y ciudades (se recarga al cambiar el periodo)
+  useEffect(() => {
+    if (selectedReport !== 'entregas') return;
+
+    let cancelled = false;
+    const run = async () => {
+      setLoadingInfo({ active: true, progress: 0, message: 'Cargando entregas y ciudades...', etaSeconds: 0 });
+      try {
+        const res = await getReporteEntregas(fechaInicio || undefined, fechaFin || undefined);
+        if (!cancelled) setReporteEntregas(res || null);
+      } catch (error) {
+        if (!cancelled) setReporteEntregas(null);
       } finally {
         if (!cancelled) setLoadingInfo({ active: false, progress: 100, message: 'Reporte listo', etaSeconds: 0 });
       }
@@ -245,7 +415,7 @@ export default function Reportes() {
   }, [selectedReport, prodFechaInicio, prodFechaFin]);
 
   useEffect(() => {
-    if (selectedReport === 'ventas-metodo' || selectedReport === 'historial-produccion') return;
+    if (selectedReport === 'ventas-metodo' || selectedReport === 'historial-produccion' || selectedReport === 'cierre-diario' || selectedReport === 'entregas') return;
     setLoaded((prev) => ({
       ...prev,
       pedidos: false,
@@ -255,7 +425,7 @@ export default function Reportes() {
   }, [fechaInicio, fechaFin, selectedReport]);
 
   useEffect(() => {
-    if (selectedReport === 'ventas-metodo' || selectedReport === 'historial-produccion') return;
+    if (selectedReport === 'ventas-metodo' || selectedReport === 'historial-produccion' || selectedReport === 'cierre-diario' || selectedReport === 'entregas') return;
 
     let cancelled = false;
 
@@ -280,7 +450,9 @@ export default function Reportes() {
         if (cancelled) return;
         try {
           if (key === 'pedidos') {
-            const res = await getPedidosResumenReportes(fechaInicio || undefined, fechaFin || undefined);
+            if (!esReporteResumen(selectedReport)) throw new Error('Reporte de pedidos inválido.');
+            setPedidosError('');
+            const res = await getPedidosResumenReportes(selectedReport, fechaInicio || undefined, fechaFin || undefined);
             if (cancelled) return;
             setPedidos(Array.isArray(res) ? res : (res?.data || []));
           }
@@ -336,7 +508,10 @@ export default function Reportes() {
           }
         } catch (error) {
           if (cancelled) return;
-          if (key === 'pedidos') setPedidos([]);
+          if (key === 'pedidos') {
+            setPedidos([]);
+            setPedidosError(error instanceof Error ? error.message : 'No se pudo cargar el reporte.');
+          }
           if (key === 'productos') setProductos([]);
           if (key === 'pedidosTodos') setPedidosTodos([]);
           if (key === 'categorias') setCategorias([]);
@@ -428,6 +603,8 @@ export default function Reportes() {
       });
     let completedOrders = 0;
     let cancelledOrders = 0;
+    // Completados sin ningún pago: regalías, no cuentan como venta
+    const regalias = { pedidos: 0, unidades: 0, valor: 0 };
     let dailySales = 0;
     let monthSales = 0;
     let monthCompletedOrders = 0;
@@ -442,10 +619,19 @@ export default function Reportes() {
 
     for (const pedido of pedidos) {
       const estado = String(pedido?.estado || 'sin_estado').toLowerCase();
-      ordersByStatus[estado] = (ordersByStatus[estado] || 0) + 1;
+      const estadoKey = pedido?.regalia ? 'completado sin pago (regalía)' : estado;
+      ordersByStatus[estadoKey] = (ordersByStatus[estadoKey] || 0) + 1;
       if (estado.includes('cancel')) cancelledOrders += 1;
       const isCompleted = COMPLETED_STATES.has(estado);
       if (!isCompleted) continue;
+      if (pedido?.regalia) {
+        regalias.pedidos += 1;
+        for (const item of Array.isArray(pedido?.productos) ? pedido.productos : []) {
+          regalias.unidades += parseNumber(item?.cantidad ?? 0);
+        }
+        regalias.valor += parseNumber(pedido?.total ?? 0);
+        continue;
+      }
 
       completedOrders += 1;
       const fecha = new Date(pedido?.fecha || pedido?.created_at || Date.now());
@@ -636,6 +822,7 @@ export default function Reportes() {
     return {
       totalPedidos: pedidos.length,
       completedOrders,
+      regalias,
       cancelledOrders,
       salesTotal,
       monthlySales,
@@ -745,10 +932,14 @@ export default function Reportes() {
       else status = 'muerto';
       const categoriaId = String(p.categoria_id ?? '');
       const categoriaNombre = p.categoria_nombre ?? categoriasMap[categoriaId] ?? null;
+      // Un perfume puede tener varias categorías (Hombre y Mujer = unisex)
+      const categoriasProducto: { id: string; nombre: string }[] = Array.isArray(p.categorias) && p.categorias.length > 0
+        ? p.categorias.map((c: any) => ({ id: String(c.id), nombre: String(c.nombre ?? categoriasMap[String(c.id)] ?? c.id) }))
+        : (categoriaId ? [{ id: categoriaId, nombre: String(categoriaNombre ?? categoriaId) }] : []);
       const unidad = String(p.unidad ?? '').trim();
       const essence = formulaEssenceMap[String(p.id)] ?? null;
       const esenciaGramosTotal = essence ? Math.round(parseNumber(p.stock) * essence.gramos) : null;
-      return { id: String(p.id), nombre: String(p.nombre ?? ''), stock: parseNumber(p.stock), unidad, esenciaGramosTotal, lastSale, daysSince, status, categoriaId, categoriaNombre };
+      return { id: String(p.id), nombre: String(p.nombre ?? ''), stock: parseNumber(p.stock), unidad, esenciaGramosTotal, lastSale, daysSince, status, categoriaId, categoriaNombre, categoriasProducto };
     }).sort((a, b) => {
       const diff = STATUS_ORDER[a.status] - STATUS_ORDER[b.status];
       if (diff !== 0) return diff;
@@ -761,7 +952,7 @@ export default function Reportes() {
 
     // Unique categories present in the product list
     const categoriasEnProductos = Array.from(
-      new Map(rows.filter((r) => r.categoriaId).map((r) => [r.categoriaId, r.categoriaNombre ?? r.categoriaId])).entries()
+      new Map(rows.flatMap((r) => r.categoriasProducto).map((c) => [c.id, c.nombre])).entries()
     ).map(([id, nombre]) => ({ id, nombre: String(nombre) })).sort((a, b) => a.nombre.localeCompare(b.nombre));
 
     return { rows, counts, categoriasEnProductos };
@@ -782,40 +973,175 @@ export default function Reportes() {
       );
     }
 
-    if (selectedReport === 'resumen-general') {
+    if (selectedReport === 'cierre-diario') {
+      const close = cierreDiario;
+      const summary = close?.resumen || {};
+      const amountRows = [
+        { label: 'Subtotal', usd: summary.subtotal_usd, bs: summary.subtotal_bs },
+        { label: 'Descuentos', usd: summary.descuentos_usd, bs: summary.descuentos_bs },
+        { label: 'Recargos', usd: summary.recargos_usd, bs: summary.recargos_bs },
+        { label: 'Total vendido', usd: summary.total_usd, bs: summary.total_bs, emphasized: true },
+      ];
+
       return (
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-          <Card><CardContent className="p-5"><p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Ventas hoy</p><p className="mt-2 text-2xl font-semibold tabular-nums">${metrics.dailySales.toFixed(2)}</p></CardContent></Card>
-          <Card><CardContent className="p-5"><p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">{fechaInicio || fechaFin ? 'Ventas del período' : 'Ventas del mes'}</p><p className="mt-2 text-2xl font-semibold tabular-nums">${metrics.monthSales.toFixed(2)}</p></CardContent></Card>
-          <Card><CardContent className="p-5"><p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">{fechaInicio || fechaFin ? 'Pedidos completados' : 'Pedidos completados (mes)'}</p><p className="mt-2 text-2xl font-semibold tabular-nums">{metrics.monthCompletedOrders}</p></CardContent></Card>
-          <Card><CardContent className="p-5"><p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Estado del negocio</p><p className="mt-2 text-xl font-semibold">{metrics.businessStatus}</p><p className="mt-1 text-xs text-muted-foreground">{metrics.businessReason}</p></CardContent></Card>
-          <Card><CardContent className="p-5"><p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Producto más vendido</p><p className="mt-2 text-sm font-medium">{metrics.topProduct ? `${metrics.topProduct.nombre} (${metrics.topProduct.cantidad} uds)` : 'Sin datos'}</p></CardContent></Card>
-          <Card><CardContent className="p-5"><p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Presentación más vendida</p><p className="mt-2 text-sm font-medium">{metrics.topPresentation ? `${metrics.topPresentation.presentacion} (${metrics.topPresentation.cantidad} uds)` : 'Sin datos'}</p></CardContent></Card>
-          <Card><CardContent className="p-5"><p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Tasa de cancelación</p><p className="mt-2 text-2xl font-semibold tabular-nums">{metrics.cancelRate.toFixed(1)}%</p></CardContent></Card>
-          <Card><CardContent className="p-5"><p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Riesgo de inventario</p><p className="mt-2 text-2xl font-semibold tabular-nums">{metrics.stockRiskRate.toFixed(1)}%</p></CardContent></Card>
-          <Card className={metrics.pedidosConCupon > 0 ? 'border-amber-200 bg-amber-50/40' : undefined}>
-            <CardContent className="p-5">
-              <p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Descuentos aplicados</p>
-              <p className="mt-2 text-2xl font-semibold tabular-nums text-amber-700">${metrics.descuentosTotal.toFixed(2)}</p>
-              <p className="mt-1 text-xs text-muted-foreground">
-                {metrics.pedidosConCupon > 0
-                  ? `en ${metrics.pedidosConCupon} ${metrics.pedidosConCupon === 1 ? 'pedido' : 'pedidos'} con cupón`
-                  : 'Sin cupones aplicados'}
-              </p>
-              {Object.keys(metrics.descuentosPorCodigo).length > 0 && (
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  {Object.entries(metrics.descuentosPorCodigo).map(([codigo, data]) => (
-                    <span key={codigo} className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10.5px] font-medium text-amber-800">
-                      <TicketPercent className="w-3 h-3" />
-                      {codigo} · -${data.descuento.toFixed(2)}
-                    </span>
-                  ))}
-                </div>
+        <div className="space-y-4">
+          <Card>
+            <CardHeader className="border-b border-border/60 pb-3">
+              <CardTitle className="text-base font-medium">Cierre diario</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4 pt-4">
+              <div className="max-w-xs space-y-1">
+                <label className="text-xs font-medium text-muted-foreground" htmlFor="fecha-cierre-diario">Fecha del cierre</label>
+                <Input
+                  id="fecha-cierre-diario"
+                  type="date"
+                  value={fechaCierre}
+                  onChange={(event) => setFechaCierre(event.target.value)}
+                  className="h-11 text-base"
+                />
+              </div>
+              {cierreError && <p role="alert" className="text-sm text-destructive">{cierreError}</p>}
+              {!cierreError && close && (
+                <>
+                  <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+                    <Card><CardContent className="p-4"><p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Pedidos vendidos</p><p className="mt-2 text-2xl font-semibold tabular-nums">{close.cantidad_pedidos}</p><p className="mt-1 text-xs text-muted-foreground">Completados con pago</p></CardContent></Card>
+                    {amountRows.map((row) => (
+                      <Card key={row.label} className={row.emphasized ? 'border-primary/40 bg-primary/5' : undefined}>
+                        <CardContent className="p-4">
+                          <p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">{row.label}</p>
+                          <p className={`mt-2 text-xl tabular-nums ${row.emphasized ? 'font-bold' : 'font-semibold'}`}>{formatCloseUsd(row.usd)}</p>
+                          <p className="mt-1 text-sm text-muted-foreground tabular-nums">{formatCloseBs(row.bs)}</p>
+                        </CardContent>
+                      </Card>
+                    ))}
+                  </div>
+
+                  {close.pedidos_sin_tasa > 0 && (
+                    <p role="status" className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+                      No se puede completar el total en bolívares: {close.pedidos_sin_tasa} pedido(s) completado(s) no tiene(n) una tasa guardada.
+                    </p>
+                  )}
+                  {close.pedidos_historicos_sin_fecha_completado > 0 && (
+                    <p role="status" className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+                      {close.pedidos_historicos_sin_fecha_completado} pedido(s) completado(s) antes de este cambio no tienen fecha de finalización registrada y no se pueden asignar a un cierre diario.
+                    </p>
+                  )}
+
+                  <Card>
+                    <CardHeader className="border-b border-border/60 pb-3">
+                      <CardTitle className="text-base font-medium">Unidades vendidas por presentación</CardTitle>
+                    </CardHeader>
+                    <CardContent className="pt-4">
+                      {close.presentaciones?.length ? (
+                        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                          {close.presentaciones.map((item: any) => (
+                            <div key={item.presentacion} className="flex items-center justify-between rounded-md border px-3 py-2">
+                              <span className="font-medium">{item.presentacion}</span>
+                              <span className="tabular-nums">{item.unidades} uds</span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-sm text-muted-foreground">No hay presentaciones vendidas en esta fecha.</p>
+                      )}
+                    </CardContent>
+                  </Card>
+
+                  {close.regalias?.cantidad_pedidos > 0 && (
+                    <Card className="border-amber-200 bg-amber-50/40">
+                      <CardHeader className="border-b border-amber-200/70 pb-3">
+                        <CardTitle className="text-base font-medium">🎁 Regalías (completados sin pago)</CardTitle>
+                        <p className="text-xs text-muted-foreground">
+                          No suman a las ventas del día. Salieron {close.regalias.unidades} perfume(s) en {close.regalias.cantidad_pedidos} pedido(s);
+                          a precio de venta habrían sido {formatCloseUsd(close.regalias.valor_usd)} · {formatCloseBs(close.regalias.valor_bs)}.
+                          Si alguno sí se cobró, registra el pago y pasará a vendidos.
+                        </p>
+                      </CardHeader>
+                      <CardContent className="space-y-3 pt-4">
+                        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                          {(close.regalias.presentaciones || []).map((item: any) => (
+                            <div key={item.presentacion} className="flex items-center justify-between rounded-md border border-amber-200 bg-white px-3 py-2">
+                              <span className="font-medium">{item.presentacion}</span>
+                              <span className="tabular-nums">{item.unidades} uds</span>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="space-y-2">
+                          {(close.regalias.pedidos || []).map((pedido: any) => (
+                            <div key={pedido.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200 bg-white px-3 py-2 text-sm">
+                              <span className="font-medium">Pedido #{pedido.id} · {pedido.cliente}</span>
+                              <span className="tabular-nums text-muted-foreground">{pedido.unidades} perfume(s) · {formatCloseUsd(pedido.valor_usd)}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </CardContent>
+                    </Card>
+                  )}
+
+                  <Card>
+                    <CardHeader className="border-b border-border/60 pb-3">
+                      <CardTitle className="text-base font-medium">Descuentos y recargos por pedido</CardTitle>
+                    </CardHeader>
+                    <CardContent className="space-y-3 pt-4">
+                      {close.pedidos?.length ? close.pedidos.map((pedido: any) => (
+                        <div key={pedido.id} className="rounded-md border p-3">
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div>
+                              <p className="font-medium">Pedido #{pedido.id} · {pedido.cliente}</p>
+                              <p className="text-xs text-muted-foreground">Tasa del pedido: {pedido.tasa_cambio ? Number(pedido.tasa_cambio).toLocaleString('es-VE') : 'No registrada'}</p>
+                            </div>
+                            <div className="text-right text-sm font-semibold tabular-nums">
+                              <p>{formatCloseUsd(pedido.total_usd)}</p>
+                              <p className="font-normal text-muted-foreground">{formatCloseBs(pedido.total_bs)}</p>
+                            </div>
+                          </div>
+                          <div className="mt-3 space-y-1 border-t pt-2 text-sm">
+                            {pedido.descuento_cupon_usd > 0 && (
+                              <div className="flex flex-wrap justify-between gap-2 text-amber-800">
+                                <span>Descuento de cupón {pedido.cupon_codigo ? `(${pedido.cupon_codigo})` : ''}</span>
+                                <span className="tabular-nums">−{formatCloseUsd(pedido.descuento_cupon_usd)} · −{formatCloseBs(pedido.descuento_cupon_bs)}</span>
+                              </div>
+                            )}
+                            {pedido.descuento_mayor_usd > 0 && (
+                              <div className="flex flex-wrap justify-between gap-2 text-amber-800">
+                                <span>Descuento al mayor {pedido.descuento_mayor_porcentaje ? `(${pedido.descuento_mayor_porcentaje}%)` : ''}</span>
+                                <span className="tabular-nums">−{formatCloseUsd(pedido.descuento_mayor_usd)} · −{formatCloseBs(pedido.descuento_mayor_bs)}</span>
+                              </div>
+                            )}
+                            {(pedido.ajustes || []).map((ajuste: any) => (
+                              <div key={ajuste.id} className={`flex flex-wrap justify-between gap-2 ${ajuste.tipo === 'descuento' ? 'text-amber-800' : 'text-red-700'}`}>
+                                <span>
+                                  {ajuste.tipo === 'descuento' ? 'Descuento' : 'Recargo'}
+                                  {' '}{ajuste.modo === 'porcentaje' ? `${ajuste.valor}%` : formatCloseUsd(ajuste.valor)}
+                                  {ajuste.motivo ? ` · ${ajuste.motivo}` : ''}
+                                </span>
+                                <span className="tabular-nums">
+                                  {ajuste.tipo === 'descuento' ? '−' : '+'}{formatCloseUsd(ajuste.monto_usd)}
+                                  {' · '}
+                                  {ajuste.tipo === 'descuento' ? '−' : '+'}{formatCloseBs(ajuste.monto_bs)}
+                                </span>
+                              </div>
+                            ))}
+                            {pedido.descuento_cupon_usd <= 0 && !(pedido.descuento_mayor_usd > 0) && (pedido.ajustes || []).length === 0 && (
+                              <p className="text-xs text-muted-foreground">Sin descuentos ni recargos.</p>
+                            )}
+                          </div>
+                        </div>
+                      )) : (
+                        <p className="text-sm text-muted-foreground">No hay pedidos completados en esta fecha.</p>
+                      )}
+                    </CardContent>
+                  </Card>
+                </>
               )}
             </CardContent>
           </Card>
         </div>
       );
+    }
+
+    if (selectedReport === 'resumen-general') {
+      return <ComparativoReport />;
     }
 
     if (selectedReport === 'ventas-periodo') {
@@ -833,6 +1159,72 @@ export default function Reportes() {
             ))}
           </CardContent>
         </Card>
+      );
+    }
+
+    if (selectedReport === 'entregas') {
+      const r = reporteEntregas;
+      if (!r) {
+        return <Card><CardContent className="p-6 text-sm text-muted-foreground">No se pudo cargar el reporte de entregas.</CardContent></Card>;
+      }
+      const usd = (n: number) => `$${Number(n || 0).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+      // Mismos colores que las etiquetas de entrega en Pedidos
+      const colorMetodo: Record<string, string> = { tienda: 'bg-violet-600', envio_nacional: 'bg-cyan-600', delivery: 'bg-pink-600', sin_dato: 'bg-gray-400' };
+      const Ranking = ({ titulo, filas, etiqueta, color, vacio }: { titulo: string; filas: any[]; etiqueta: (f: any) => string; color: string; vacio: string }) => {
+        const max = Math.max(1, ...filas.map((f) => Number(f.pedidos) || 0));
+        return (
+          <Card>
+            <CardHeader className="border-b border-border/60 pb-3"><CardTitle className="text-base font-medium">{titulo}</CardTitle></CardHeader>
+            <CardContent className="space-y-3 p-4">
+              {filas.length === 0 ? <p className="text-sm text-muted-foreground">{vacio}</p> : filas.map((f, i) => (
+                <div key={i}>
+                  <div className="flex items-baseline justify-between gap-3 text-sm">
+                    <span className="min-w-0 truncate font-medium">{i + 1}. {etiqueta(f)}</span>
+                    <span className="shrink-0 tabular-nums text-muted-foreground">{f.pedidos} pedido{f.pedidos === 1 ? '' : 's'} · {usd(f.monto)}</span>
+                  </div>
+                  <div className="mt-1 h-2 rounded-full bg-muted"><div className={`h-2 rounded-full ${color}`} style={{ width: `${(Number(f.pedidos) / max) * 100}%` }} /></div>
+                </div>
+              ))}
+            </CardContent>
+          </Card>
+        );
+      };
+      return (
+        <div className="space-y-4">
+          <div className="grid gap-3 sm:grid-cols-3">
+            <Card><CardContent className="p-4"><p className="text-xs text-muted-foreground">Pedidos del periodo</p><p className="text-2xl font-semibold tabular-nums">{r.total_pedidos}</p><p className="text-xs text-muted-foreground">{usd(r.total_monto)} · sin cancelados</p></CardContent></Card>
+            <Card><CardContent className="p-4"><p className="text-xs text-muted-foreground">Envíos nacionales</p><p className="text-2xl font-semibold tabular-nums">{r.envios_nacionales}</p><p className="text-xs text-muted-foreground">{r.estados?.length || 0} estado(s) distintos</p></CardContent></Card>
+            <Card><CardContent className="p-4"><p className="text-xs text-muted-foreground">Estado con más compras</p><p className="truncate text-2xl font-semibold">{r.estados?.[0]?.estado || '—'}</p><p className="text-xs text-muted-foreground">{r.ciudades?.[0] ? `Ciudad top: ${r.ciudades[0].ciudad}` : 'Aún sin datos de ciudad'}</p></CardContent></Card>
+          </div>
+
+          <Card>
+            <CardHeader className="border-b border-border/60 pb-3"><CardTitle className="text-base font-medium">Por método de entrega</CardTitle></CardHeader>
+            <CardContent className="space-y-3 p-4">
+              {(r.metodos || []).length === 0 ? <p className="text-sm text-muted-foreground">No hay pedidos en este periodo.</p> : r.metodos.map((m: any) => (
+                <div key={m.tipo}>
+                  <div className="flex items-baseline justify-between gap-3 text-sm">
+                    <span className="font-medium">{m.metodo}</span>
+                    <span className="tabular-nums text-muted-foreground">{m.pedidos} · {m.porcentaje}% · {usd(m.monto)}</span>
+                  </div>
+                  <div className="mt-1 h-2.5 rounded-full bg-muted"><div className={`h-2.5 rounded-full ${colorMetodo[m.tipo] || 'bg-gray-400'}`} style={{ width: `${m.porcentaje}%` }} /></div>
+                </div>
+              ))}
+            </CardContent>
+          </Card>
+
+          <div className="grid gap-4 lg:grid-cols-2">
+            <Ranking titulo="Estados desde donde más nos compran" filas={r.estados || []} etiqueta={(f) => f.estado} color="bg-cyan-600" vacio="Aún no hay envíos nacionales con estado registrado." />
+            <Ranking titulo="Ciudades desde donde más nos compran" filas={(r.ciudades || []).slice(0, 15)} etiqueta={(f) => `${f.ciudad}, ${f.estado}`} color="bg-cyan-500" vacio="Aún no hay envíos nacionales con ciudad registrada." />
+            <Ranking titulo="Empresas de envío" filas={r.empresas_envio || []} etiqueta={(f) => f.empresa} color="bg-cyan-400" vacio="Sin envíos nacionales en este periodo." />
+            <Ranking titulo="Retiro en tienda por sucursal" filas={r.sucursales || []} etiqueta={(f) => f.sucursal} color="bg-violet-500" vacio="Sin retiros en tienda en este periodo." />
+          </div>
+
+          {r.envios_sin_destino > 0 && (
+            <p className="text-xs text-muted-foreground">
+              {r.envios_sin_destino} envío(s) nacional(es) de este periodo no tienen estado ni ciudad: se hicieron antes de que la tienda empezara a pedir esos datos.
+            </p>
+          )}
+        </div>
       );
     }
 
@@ -1066,7 +1458,7 @@ export default function Reportes() {
       const filtered = rows.filter((r) => {
         const matchStatus = rotacionFilter === 'todos' || r.status === rotacionFilter;
         const matchSearch = !rotacionSearch || normalizeText(r.nombre).includes(normalizeText(rotacionSearch));
-        const matchCategoria = !rotacionCategoria || r.categoriaId === rotacionCategoria;
+        const matchCategoria = !rotacionCategoria || r.categoriasProducto.some((c) => c.id === rotacionCategoria);
         const matchPeriodo = rotacionPeriodo === null || (r.daysSince === null || r.daysSince >= rotacionPeriodo);
         return matchStatus && matchSearch && matchCategoria && matchPeriodo;
       });
@@ -1402,39 +1794,16 @@ export default function Reportes() {
 
     if (selectedReport === 'clientes') {
       return (
-        <Card>
-          <CardHeader className="border-b border-border/60 pb-3"><CardTitle className="text-base font-medium">Clientes frecuentes</CardTitle></CardHeader>
-          <CardContent className="space-y-2 pt-4">
-            {metrics.topCustomers.map((item, index) => (
-              <details key={`${item.nombre}-${index}`} className="rounded-md border p-3">
-                <summary className="flex cursor-pointer list-none items-center justify-between gap-3">
-                  <span>{index + 1}. {item.nombre}</span>
-                  <span className="text-right text-sm text-muted-foreground">{item.pedidos} pedidos | {parseNumber(item.monto).toFixed(2)}</span>
-                </summary>
-                <div className="mt-2 space-y-1">
-                  {(Array.isArray(item.pedidos_resumen) ? item.pedidos_resumen : []).map((pedido: any) => (
-                    <div key={`${item.nombre}-pedido-${pedido.id}`} className="flex items-center justify-between rounded border px-2 py-1 text-xs">
-                      <span>Pedido #{pedido.id} | {String(pedido.estado || 'N/A')}</span>
-                      <span>{parseNumber(pedido.total).toFixed(2)} | {parseNumber(pedido.items_count)} items</span>
-                    </div>
-                  ))}
-                </div>
-              </details>
-            ))}
-          </CardContent>
-        </Card>
+        <RecomprasReport
+          fechaInicio={fechaInicio}
+          fechaFin={fechaFin}
+          onCambiarPeriodo={(inicio, fin) => { setFechaInicio(inicio); setFechaFin(fin); }}
+        />
       );
     }
 
     if (selectedReport === 'rentabilidad') {
-      const margen = metrics.salesTotal > 0 ? (metrics.utilidadEstimada / metrics.salesTotal) * 100 : 0;
-      return (
-        <div className="grid gap-4 md:grid-cols-3">
-          <Card><CardContent className="p-5"><p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Ingresos estimados</p><p className="mt-2 text-2xl font-semibold tabular-nums">${metrics.salesTotal.toFixed(2)}</p></CardContent></Card>
-          <Card><CardContent className="p-5"><p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Costos estimados</p><p className="mt-2 text-2xl font-semibold tabular-nums">${metrics.totalCostoEstimado.toFixed(2)}</p></CardContent></Card>
-          <Card><CardContent className="p-5"><p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Margen estimado</p><p className="mt-2 text-2xl font-semibold tabular-nums">{margen.toFixed(1)}%</p></CardContent></Card>
-        </div>
-      );
+      return <RentabilidadReport fechaInicio={fechaInicio} fechaFin={fechaFin} />;
     }
 
     if (selectedReport === 'ticket-promedio') {
@@ -1470,27 +1839,32 @@ export default function Reportes() {
     <Layout>
       <div className="space-y-6">
         <div>
-          <h2 className="text-2xl font-semibold tracking-tight">Reportes de análisis</h2>
+          <p className="text-[10.5px] font-semibold uppercase tracking-[0.2em] text-[#a8874a]">General</p>
+          <h2 className="mt-1 font-bell-mt text-[30px] font-normal leading-tight">Reportes de análisis</h2>
           <p className="text-sm text-muted-foreground">Panel informativo para evaluar ventas, clientes, productos y reposicion.</p>
         </div>
 
-        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-          {REPORT_OPTIONS.map((report) => {
+        {/* Teléfono: fila de botones que se desliza de lado (el reporte queda justo debajo). Tablet y PC: tarjetas como antes */}
+        <div ref={menuRef} className="-mx-4 flex gap-2 overflow-x-auto px-4 pb-1 [scrollbar-width:none] md:mx-0 md:grid md:grid-cols-2 md:gap-3 md:overflow-visible md:px-0 md:pb-0 xl:grid-cols-4 [&::-webkit-scrollbar]:hidden">
+          {REPORT_OPTIONS.filter((report) => permitidos.has(report.slug)).map((report) => {
             const route = report.slug === 'resumen-general' ? '/reportes' : `/reportes/${report.slug}`;
             const active = selectedReport === report.slug;
             return (
               <Link
                 key={report.slug}
                 to={route}
-                className={`rounded-lg border p-4 transition-colors ${active ? 'border-primary bg-primary/5' : 'hover:bg-muted/50'}`}
+                state={{ keepScroll: true, irAlReporte: true }}
+                data-activo={active ? '1' : undefined}
+                className={`shrink-0 whitespace-nowrap rounded-full border px-3.5 py-2 text-[13px] transition-colors md:whitespace-normal md:rounded-xl md:p-4 md:text-sm ${active ? 'border-foreground bg-foreground text-white md:bg-foreground/5 md:text-foreground' : 'border-border bg-card hover:bg-muted/50'}`}
               >
                 <p className="font-medium">{report.title}</p>
-                <p className="mt-1 text-xs text-muted-foreground">{report.description}</p>
+                <p className="mt-1 hidden text-xs text-muted-foreground md:block">{report.description}</p>
               </Link>
             );
           })}
         </div>
 
+        <div ref={reporteRef} className="scroll-mt-20 space-y-6">
         {DATE_FILTER_REPORTS.has(selectedReport) && (
           <Card>
             <CardContent className="grid gap-3 p-4 md:grid-cols-[1fr_1fr_auto] md:items-end">
@@ -1533,7 +1907,16 @@ export default function Reportes() {
           </Card>
         )}
 
-        {renderReport()}
+        {REPORTES_CON_REGALIAS.has(selectedReport) && metrics.regalias?.pedidos > 0 && (
+          <p role="status" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+            🎁 {metrics.regalias.pedidos} pedido(s) completado(s) sin pago ({metrics.regalias.unidades} perfume(s), ${metrics.regalias.valor.toFixed(2)} a precio de venta) son regalías y no cuentan como venta en este reporte.
+          </p>
+        )}
+
+        {esReporteResumen(selectedReport) && pedidosError
+          ? <p role="alert" className="text-sm text-destructive">{pedidosError}</p>
+          : renderReport()}
+        </div>
       </div>
     </Layout>
   );

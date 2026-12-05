@@ -13,8 +13,17 @@ export default {
       },
     },
     extend: {
+      // Tablets (p. ej. Redmi Pad 2 en la tienda): pantalla táctil, ancha y alta. No aplica en PC (mouse)
+      // ni en celulares (angostos, o bajos cuando están acostados).
+      //   tablet:  vertical y horizontal · tabletv: solo vertical (~800 px) · tableth: solo horizontal (~1280 px)
+      screens: {
+        tablet: { raw: '(pointer: coarse) and (min-width: 700px) and (min-height: 600px)' },
+        tabletv: { raw: '(pointer: coarse) and (min-width: 700px) and (max-width: 1023px) and (min-height: 600px)' },
+        tableth: { raw: '(pointer: coarse) and (min-width: 1024px) and (min-height: 600px)' },
+      },
       fontFamily: {
-        'bell-mt': ['Bell MT', 'serif'],
+        // Bell MT no viene de Google Fonts: donde no esté instalada (teléfonos) se usa Georgia o la serif del sistema
+        'bell-mt': ['Bell MT', 'Georgia', 'serif'],
         'montserrat': ['Montserrat', 'sans-serif'],
       },
       colors: {
@@ -31,7 +40,9 @@ export default {
           900: '#1a1a1a',
         },
         primary: {
-          DEFAULT: '#ca9e67',
+          // Sigue la variable --primary: dorado en la tienda (:root) y negro suave en el panel (.panel-mirra)
+          DEFAULT: 'hsl(var(--primary) / <alpha-value>)',
+          foreground: 'hsl(var(--primary-foreground) / <alpha-value>)',
           100: '#f5eee6',
           200: '#e8d9c5',
           300: '#dcc4a4',
@@ -115,6 +126,18 @@ export default {
           700: '#948773',
           800: '#6f6050',
           900: '#4a3f33',
+        },
+
+        // Estilo nuevo de la tienda (2026-11, maquetas/tienda-nueva.html): crema, negro suave y dorado solo de acento.
+        // Solo la tienda pública los usa; el panel sigue con su paleta.
+        mirra: {
+          tinta: '#1c1917',     // texto y botones principales
+          suave: '#78716c',     // texto secundario
+          linea: '#ece6de',     // bordes finos
+          fondo: '#faf8f5',     // fondo de página
+          crema: '#f3eee8',     // fondo de fotos y bloques
+          oro: '#b08a57',       // detalles dorados
+          'oro-osc': '#8a6a3e', // dorado para texto pequeño
         },
 
         // Semantic tokens mapped to the palette
