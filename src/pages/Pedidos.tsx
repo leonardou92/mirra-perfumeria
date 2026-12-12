@@ -27,6 +27,7 @@ import { format } from 'date-fns';
 import { toast } from "sonner";
 import ResumenTamanos from '@/components/ResumenTamanos';
 import { ordenarPorTamano } from '@/lib/pedidoTamanos';
+import { MOTIVOS_RECARGO, tipoRecargo } from '@/lib/recargoPedido';
 
 type AjusteDraft = {
   id?: number | string;
@@ -2846,14 +2847,33 @@ export default function Pedidos() {
                                     className="h-9 w-full rounded-[10px] border border-input bg-background px-2.5 text-sm outline-none focus:border-foreground"
                                   />
                                 </div>
+                                {ajuste.tipo === 'recargo' && (
+                                  <div className="col-span-2 flex flex-wrap gap-1.5 md:order-last md:col-span-full" role="group" aria-label="¿Qué es el recargo?">
+                                    {([['delivery', MOTIVOS_RECARGO.delivery], ['bolsa', MOTIVOS_RECARGO.bolsa], ['otro', 'Otro']] as const).map(([id, texto]) => {
+                                      const activo = tipoRecargo(ajuste.motivo) === id;
+                                      return (
+                                        <button key={id} type="button" aria-pressed={activo}
+                                          onClick={() => {
+                                            if (activo) return;
+                                            handleAjusteChange(index, 'motivo', id === 'otro' ? '' : texto);
+                                            if (id === 'otro') document.getElementById(`motivo-ajuste-${index}`)?.focus();
+                                          }}
+                                          className={`h-8 rounded-full border px-3 text-[12.5px] ${activo ? 'border-foreground bg-foreground text-background' : 'border-input bg-background'}`}>
+                                          {texto}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                )}
                                 <div className="col-span-2 md:col-span-1">
                                   <label className="text-xs text-muted-foreground">Motivo</label>
                                   <input
+                                    id={`motivo-ajuste-${index}`}
                                     type="text"
                                     value={ajuste.motivo}
                                     onChange={(e) => handleAjusteChange(index, 'motivo', e.target.value)}
                                     className="h-9 w-full rounded-[10px] border border-input bg-background px-2.5 text-sm outline-none focus:border-foreground"
-                                    placeholder="Ej. Descuento promocional"
+                                    placeholder={ajuste.tipo === 'recargo' ? 'Escribe el motivo' : 'Ej. Descuento promocional'}
                                   />
                                 </div>
                                 <div className="col-span-1 md:col-span-1">
