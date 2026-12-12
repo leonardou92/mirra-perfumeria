@@ -1,12 +1,10 @@
-// Tipo de un recargo del pedido según su motivo. Contabilidad lo usa así (misma regla en el back, services/recargosPedido.js):
+// Motivos fijos de un recargo del pedido. Contabilidad los separa por este texto (back: services/recargosPedido.js):
 // el delivery lo paga el cliente y sale igual (no suma); los demás recargos sí suman a "Te quedó".
-const ES_DELIVERY = /del[iy][vb]|envio|domicili|motorizad|\bmrw\b|\bzoom\b|\btealca\b/;
+export const MOTIVOS_RECARGO = ['Delivery', 'Bolsa de regalo'];
 
-export const MOTIVOS_RECARGO = { delivery: 'Delivery', bolsa: 'Bolsa de regalo' } as const;
-
-export function tipoRecargo(motivo: string | null | undefined): 'delivery' | 'bolsa' | 'otro' | null {
-  const m = String(motivo || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
-  if (!m) return null;
-  if (ES_DELIVERY.test(m)) return 'delivery';
-  return m === 'bolsa de regalo' ? 'bolsa' : 'otro';
+/** Opción de la lista que corresponde a un motivo guardado: uno fijo, 'otro' (texto libre) o '' (sin elegir). */
+export function opcionRecargo(motivo: string | null | undefined): string {
+  const m = String(motivo || '').trim().toLowerCase();
+  if (!m) return '';
+  return MOTIVOS_RECARGO.find((x) => x.toLowerCase() === m) || 'otro';
 }

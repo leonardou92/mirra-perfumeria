@@ -27,7 +27,7 @@ import { format } from 'date-fns';
 import { toast } from "sonner";
 import ResumenTamanos from '@/components/ResumenTamanos';
 import { ordenarPorTamano } from '@/lib/pedidoTamanos';
-import { MOTIVOS_RECARGO, tipoRecargo } from '@/lib/recargoPedido';
+import { MOTIVOS_RECARGO, opcionRecargo } from '@/lib/recargoPedido';
 
 type AjusteDraft = {
   id?: number | string;
@@ -35,6 +35,8 @@ type AjusteDraft = {
   modo: 'porcentaje' | 'monto';
   valor: number;
   motivo: string;
+  /** Recargo con motivo escrito a mano (opción "Otro" de la lista) */
+  motivoOtro?: boolean;
 };
 
 type AjustesSummary = {
@@ -847,17 +849,26 @@ export default function Pedidos() {
           return { ...item, valor: Number.isFinite(num) && num >= 0 ? num : 0 };
         }
         if (field === 'tipo') {
-          return { ...item, tipo: value === 'recargo' ? 'recargo' : 'descuento' };
+          // Un motivo de la lista de recargos no sirve para un descuento
+          const deLista = MOTIVOS_RECARGO.includes(item.motivo);
+          return { ...item, tipo: value === 'recargo' ? 'recargo' : 'descuento', motivo: deLista ? '' : item.motivo, motivoOtro: false };
         }
         if (field === 'modo') {
           return { ...item, modo: value === 'monto' ? 'monto' : 'porcentaje' };
         }
         if (field === 'motivo') {
-          return { ...item, motivo: String(value ?? '') };
+          return { ...item, motivo: String(value ?? ''), motivoOtro: item.tipo === 'recargo' };
         }
         return item;
       })
     );
+    setAjustesDirty(true);
+  };
+
+  // Motivo de un recargo: uno de la lista, o "otro" para escribirlo
+  const handleMotivoRecargo = (index: number, opcion: string) => {
+    setAjustesDraft((prev) => prev.map((item, idx) => (idx !== index ? item
+      : { ...item, motivo: opcion === 'otro' ? '' : opcion, motivoOtro: opcion === 'otro' })));
     setAjustesDirty(true);
   };
 
@@ -2847,35 +2858,44 @@ export default function Pedidos() {
                                     className="h-9 w-full rounded-[10px] border border-input bg-background px-2.5 text-sm outline-none focus:border-foreground"
                                   />
                                 </div>
-                                {ajuste.tipo === 'recargo' && (
-                                  <div className="col-span-2 flex flex-wrap gap-1.5 md:order-last md:col-span-full" role="group" aria-label="¿Qué es el recargo?">
-                                    {([['delivery', MOTIVOS_RECARGO.delivery], ['bolsa', MOTIVOS_RECARGO.bolsa], ['otro', 'Otro']] as const).map(([id, texto]) => {
-                                      const activo = tipoRecargo(ajuste.motivo) === id;
-                                      return (
-                                        <button key={id} type="button" aria-pressed={activo}
-                                          onClick={() => {
-                                            if (activo) return;
-                                            handleAjusteChange(index, 'motivo', id === 'otro' ? '' : texto);
-                                            if (id === 'otro') document.getElementById(`motivo-ajuste-${index}`)?.focus();
-                                          }}
-                                          className={`h-8 rounded-full border px-3 text-[12.5px] ${activo ? 'border-foreground bg-foreground text-background' : 'border-input bg-background'}`}>
-                                          {texto}
-                                        </button>
-                                      );
-                                    })}
+                                <div className="col-span-2 md:col-span-1">
+                                  <label htmlFor={`motivo-ajuste-${index}`} className="text-xs text-muted-foreground">Motivo</label>
+                                  {ajuste.tipo === 'recargo' ? (
+                                    <select
+                                      id={`motivo-ajuste-${index}`}
+                                      value={ajuste.motivoOtro ? 'otro' : opcionRecargo(ajuste.motivo)}
+                                      onChange={(e) => handleMotivoRecargo(index, e.target.value)}
+                                      className="h-9 w-full rounded-[10px] border border-input bg-background px-2.5 text-sm outline-none focus:border-foreground"
+                                    >
+                                      <option value="" disabled>Elige el motivo</option>
+                                      {MOTIVOS_RECARGO.map((m) => <option key={m} value={m}>{m}</option>)}
+                                      <option value="otro">Otro</option>
+                                    </select>
+                                  ) : (
+                                    <input
+                                      id={`motivo-ajuste-${index}`}
+                                      type="text"
+                                      value={ajuste.motivo}
+                                      onChange={(e) => handleAjusteChange(index, 'motivo', e.target.value)}
+                                      className="h-9 w-full rounded-[10px] border border-input bg-background px-2.5 text-sm outline-none focus:border-foreground"
+                                      placeholder="Ej. Descuento promocional"
+                                    />
+                                  )}
+                                </div>
+                                {ajuste.tipo === 'recargo' && (ajuste.motivoOtro || opcionRecargo(ajuste.motivo) === 'otro') && (
+                                  <div className="col-span-2 md:order-last md:col-span-full">
+                                    <label htmlFor={`motivo-otro-${index}`} className="text-xs text-muted-foreground">¿Cuál es el motivo?</label>
+                                    <input
+                                      id={`motivo-otro-${index}`}
+                                      type="text"
+                                      autoFocus={ajuste.motivoOtro && !ajuste.motivo}
+                                      value={ajuste.motivo}
+                                      onChange={(e) => handleAjusteChange(index, 'motivo', e.target.value)}
+                                      className="h-9 w-full rounded-[10px] border border-input bg-background px-2.5 text-sm outline-none focus:border-foreground"
+                                      placeholder="Ej. Empaque especial"
+                                    />
                                   </div>
                                 )}
-                                <div className="col-span-2 md:col-span-1">
-                                  <label className="text-xs text-muted-foreground">Motivo</label>
-                                  <input
-                                    id={`motivo-ajuste-${index}`}
-                                    type="text"
-                                    value={ajuste.motivo}
-                                    onChange={(e) => handleAjusteChange(index, 'motivo', e.target.value)}
-                                    className="h-9 w-full rounded-[10px] border border-input bg-background px-2.5 text-sm outline-none focus:border-foreground"
-                                    placeholder={ajuste.tipo === 'recargo' ? 'Escribe el motivo' : 'Ej. Descuento promocional'}
-                                  />
-                                </div>
                                 <div className="col-span-1 md:col-span-1">
                                   <label className="text-xs text-muted-foreground">Monto</label>
                                   <div className="flex h-9 items-center justify-end rounded-[10px] bg-muted px-2.5 text-sm font-semibold tabular-nums">
