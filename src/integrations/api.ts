@@ -1602,6 +1602,7 @@ async function apiFetch(endpoint: string, options: RequestInit = {}) {
             || path.startsWith('/categoria/')
             || path.startsWith('/perfume/')
             || path === '/perfumes-arabes'
+            || path === '/perfumes-al-mayor'
             || path === '/set-toda-ocasion'
             || path === '/about'
             || path === '/comunidad'

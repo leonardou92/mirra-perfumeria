@@ -32,7 +32,7 @@ const HOST_SIN_WWW = HOST_CANONICO.replace(/^www\./, ''); // mirraperfumeria.com
 const CATALOGO_URL = process.env.CATALOGO_URL || 'https://api.mirraperfumeria.com/api/productos/catalogo';
 
 // ---------- Páginas de la aplicación (copiadas de src/App.tsx) ----------
-const RUTAS_TIENDA = ['/', '/perfumes-arabes', '/about', '/comunidad', '/set-toda-ocasion', '/rastreo', '/terminos', '/privacidad'];
+const RUTAS_TIENDA = ['/', '/perfumes-arabes', '/perfumes-al-mayor', '/about', '/comunidad', '/set-toda-ocasion', '/rastreo', '/terminos', '/privacidad'];
 const PREFIJOS_TIENDA = ['/categoria/', '/perfume/', '/p/'];
 // Panel y login: existen, pero Google no debe guardarlas
 const RUTAS_PANEL = ['/login', '/influencer', '/dashboard', '/productos', '/proveedores', '/almacenes', '/formulas',
@@ -40,6 +40,7 @@ const RUTAS_PANEL = ['/login', '/influencer', '/dashboard', '/productos', '/prov
   '/bancos', '/categorias', '/pagos', '/contabilidad', '/movimientos'];
 const PREFIJOS_PANEL = ['/reportes/', '/admin/'];
 const SLUG_FAVORITOS = 'favoritos';
+const RUTA_AL_MAYOR = '/perfumes-al-mayor';
 
 // Título y descripción de cada página (los mismos que usa la tienda para la pestaña)
 const PAGINAS_SEO = (() => {
@@ -211,7 +212,7 @@ const PAGINAS_LISTA = {
 function contenidoLista(ruta, productos) {
   const { titulo, texto, filtro } = PAGINAS_LISTA[ruta];
   const suyos = productos.filter(filtro).sort((a, b) => Number(Boolean(a.agotado)) - Number(Boolean(b.agotado)));
-  const menu = [['/', 'Todos'], ['/categoria/hombre', 'Para hombre'], ['/categoria/mujer', 'Para mujer'], [ARABES.ruta, ARABES.titulo],
+  const menu = [['/', 'Todos'], ['/categoria/hombre', 'Para hombre'], ['/categoria/mujer', 'Para mujer'], [ARABES.ruta, ARABES.titulo], [RUTA_AL_MAYOR, 'Perfumes al mayor'],
     ['/set-toda-ocasion', 'Set Toda Ocasión'], ['/comunidad', 'Reseñas y cómo llegar'], ['/about', 'Nosotros']];
   return `
 <style>
@@ -235,6 +236,58 @@ function contenidoLista(ruta, productos) {
   <ul class="lista">
 ${enlacesPerfumes(suyos)}
   </ul></section>
+</main>`;
+}
+
+// ---------- Perfumes al mayor ----------
+// Reglas del descuento (las del panel), guardadas 10 minutos. Si no llegan, la página sale sin la tabla.
+let mayor = null;
+let mayorHora = 0;
+async function obtenerDescuentoMayor() {
+  if (Date.now() - mayorHora < VIGENCIA_MS) return mayor;
+  mayorHora = Date.now();
+  try {
+    const r = await fetch(new URL('/api/descuento-mayor/activo', CATALOGO_URL), { signal: AbortSignal.timeout(8000) });
+    if (!r.ok) throw new Error(`respondió ${r.status}`);
+    mayor = await r.json();
+  } catch (e) {
+    console.error('[tienda] No se pudo leer el descuento al mayor:', e.message);
+  }
+  return mayor;
+}
+
+// Precio más usado de cada tamaño (igual que preciosPorTamano de src/lib/perfumesAlMayor.ts)
+function preciosAlMayor(productos, config) {
+  const cuentan = new Set((config?.tamanos_ml || []).map(Number));
+  const tamanos = new Map();
+  for (const p of productos) for (const f of p.formulas || []) {
+    const ml = tamanoDe(f.nombre); const precio = Number(f.precio_venta);
+    if (!cuentan.has(ml) || !(precio > 0)) continue;
+    const veces = tamanos.get(ml) || new Map();
+    veces.set(precio, (veces.get(precio) || 0) + 1);
+    tamanos.set(ml, veces);
+  }
+  return [...tamanos]
+    .filter(([, v]) => [...v.values()].reduce((s, n) => s + n, 0) >= productos.length / 4)
+    .map(([ml, v]) => ({ ml, precio: [...v].sort((a, b) => b[1] - a[1])[0][0] }))
+    .sort((a, b) => a.ml - b.ml);
+}
+
+// Lo que lee Google (y se ve un instante mientras carga): los mismos textos de src/pages/PerfumesAlMayor.tsx
+function contenidoAlMayor(productos, config) {
+  const niveles = config?.activo ? [...config.niveles].sort((a, b) => a.desde - b.desde) : [];
+  const precios = preciosAlMayor(productos, config);
+  const usd = (n) => `$${n.toFixed(2).replace(/\.00$/, '').replace('.', ',')}`;
+  const filas = precios.map((p) => `<li>${p.ml} ml: ${usd(p.precio)}${niveles.map((n) => `; desde ${n.desde} perfumes, ${usd(p.precio * (1 - n.porcentaje / 100))} cada uno (${Number(n.porcentaje)}% menos)`).join('')}</li>`).join('');
+  return `
+<main style="max-width:640px;margin:0 auto;padding:130px 16px 40px;font-family:Inter,system-ui,sans-serif;color:#78716c;line-height:1.6;min-height:100vh;box-sizing:border-box">
+  <h1 style="margin:0;font-size:13px;font-weight:500">Perfumes al mayor en Maracaibo</h1>
+  <p style="margin:8px 0 12px;font-family:Georgia,serif;font-size:32px;line-height:1.12;color:#1c1917">Mientras más llevas, menos pagas</p>
+  <p>${niveles[0] ? `Desde ${niveles[0].desde} perfumes tienes ${Number(niveles[0].porcentaje)}% de descuento. ` : ''}Combina las fragancias y los tamaños que quieras.</p>
+  ${filas ? `<h2 style="font-family:Georgia,serif;font-weight:400;color:#1c1917">Precio por perfume</h2><ul>${filas}</ul>` : ''}
+  <h2 style="font-family:Georgia,serif;font-weight:400;color:#1c1917">Cómo lo recibes</h2>
+  <ul><li>Delivery en Maracaibo y San Francisco</li><li>Envíos a toda Venezuela</li><li>Retiro en tienda: C.C. Aviur, local #4, Urb. Raúl Leoni</li></ul>
+  <p><a href="/">Ver perfumes</a> · <a href="/categoria/hombre">Hombre</a> · <a href="/categoria/mujer">Mujer</a> · <a href="${ARABES.ruta}">${escapar(ARABES.titulo)}</a></p>
 </main>`;
 }
 
@@ -320,6 +373,7 @@ async function sitemap() {
   const urls = [
     { loc: `${SITIO}/`, prioridad: '1.0' },
     { loc: `${SITIO}${ARABES.ruta}`, prioridad: '0.9' },
+    { loc: `${SITIO}${RUTA_AL_MAYOR}`, prioridad: '0.8' },
     { loc: `${SITIO}/set-toda-ocasion`, prioridad: '0.6' },
     { loc: `${SITIO}/comunidad`, prioridad: '0.6' },
     { loc: `${SITIO}/about`, prioridad: '0.5' },
@@ -458,7 +512,9 @@ async function pagina(req, res, ruta) {
   if (textos) {
     // Portada, Hombre, Mujer y árabes: llegan con su lista de perfumes escrita (sin catálogo, la tienda se arma sola)
     const productos = PAGINAS_LISTA[limpia] ? await obtenerCatalogo() : null;
-    const raiz = productos ? `<div id="root">${contenidoLista(limpia, productos)}</div>` : '<div id="root"></div>';
+    let contenido = '';
+    if (limpia === RUTA_AL_MAYOR) contenido = contenidoAlMayor((await obtenerCatalogo()) || [], await obtenerDescuentoMayor());
+    const raiz = contenido ? `<div id="root">${contenido}</div>` : productos ? `<div id="root">${contenidoLista(limpia, productos)}</div>` : '<div id="root"></div>';
     return html(200, ponerEtiquetas(plantilla, {
       titulo: textos.titulo, descripcion: textos.descripcion, url: `${SITIO}${limpia === '/' ? '/' : limpia}`,
       imagen: `${SITIO}/logoColor.png`, tipo: 'website',

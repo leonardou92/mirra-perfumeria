@@ -9,6 +9,7 @@ import Comunidad from "./pages/Comunidad";
 import SetTodaOcasion from "./pages/SetTodaOcasion";
 import { Terminos, Privacidad } from "./pages/Legal";
 import AbrirPerfume from "./pages/AbrirPerfume";
+import PerfumesAlMayor from "./pages/PerfumesAlMayor";
 import Rastreo from "./pages/Rastreo";
 import NotFound from "./pages/NotFound";
 import ProtectedRoute from "./components/ProtectedRoute";
@@ -70,6 +71,7 @@ const App = () => (
             <Route path="/perfume/:perfumeSlug" element={<Hero />} />
             {/* Solo los inspirados en casas árabes (src/lib/perfumesArabes.json) */}
             <Route path="/perfumes-arabes" element={<Hero coleccion="arabes" />} />
+            <Route path="/perfumes-al-mayor" element={<PerfumesAlMayor />} />
             <Route path="/about" element={<AboutUs />} />
             <Route path="/comunidad" element={<Comunidad />} />
             <Route path="/set-toda-ocasion" element={<SetTodaOcasion />} />
