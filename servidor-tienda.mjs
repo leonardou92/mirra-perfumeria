@@ -3,7 +3,7 @@
 //  - /perfume/<nombre>-<id>: la página ya trae escritos el nombre, "inspirado en", notas, tamaños,
 //    foto y disponibilidad (Google la lee sin tener que armar la tienda). Luego la tienda se carga
 //    normal con ese perfume abierto.
-//  - Portada, Hombre, Mujer e inspirados en árabes: la página ya trae escrita su lista de perfumes con enlaces.
+//  - Portada, Hombre, Mujer e inspirados en árabes o en nicho: la página ya trae escrita su lista de perfumes con enlaces.
 //  - /sitemap.xml: lista de todas las páginas y perfumes visibles.
 //  - Direcciones que no existen responden 404 (antes respondían "todo bien").
 //  - mirraperfumeria.com (sin www) pasa a www.mirraperfumeria.com.
@@ -32,7 +32,7 @@ const HOST_SIN_WWW = HOST_CANONICO.replace(/^www\./, ''); // mirraperfumeria.com
 const CATALOGO_URL = process.env.CATALOGO_URL || 'https://api.mirraperfumeria.com/api/productos/catalogo';
 
 // ---------- Páginas de la aplicación (copiadas de src/App.tsx) ----------
-const RUTAS_TIENDA = ['/', '/perfumes-arabes', '/perfumes-al-mayor', '/about', '/comunidad', '/set-toda-ocasion', '/rastreo', '/terminos', '/privacidad'];
+const RUTAS_TIENDA = ['/', '/perfumes-arabes', '/perfumes-nicho', '/perfumes-al-mayor', '/about', '/comunidad', '/set-toda-ocasion', '/rastreo', '/terminos', '/privacidad'];
 const PREFIJOS_TIENDA = ['/categoria/', '/perfume/', '/p/'];
 // Panel y login: existen, pero Google no debe guardarlas
 const RUTAS_PANEL = ['/login', '/influencer', '/dashboard', '/productos', '/proveedores', '/almacenes', '/formulas',
@@ -52,15 +52,19 @@ const PAGINAS_SEO = (() => {
   }
 })();
 
-// Casas árabes y textos de /perfumes-arabes (los mismos que usa src/lib/perfumesArabes.ts)
-const ARABES = (() => {
+// Casas y textos de /perfumes-arabes y /perfumes-nicho (los mismos que usa src/lib/colecciones.ts)
+const leerColeccion = (archivo, respaldo) => {
   try {
-    return JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'src', 'lib', 'perfumesArabes.json'), 'utf8'));
+    return JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'src', 'lib', archivo), 'utf8'));
   } catch (e) {
-    console.error('[tienda] No se pudo leer src/lib/perfumesArabes.json:', e.message);
-    return { ruta: '/perfumes-arabes', titulo: 'Perfumes inspirados en árabes', texto: '', casas: [] };
+    console.error(`[tienda] No se pudo leer src/lib/${archivo}:`, e.message);
+    return { ...respaldo, texto: '', casas: [] };
   }
-})();
+};
+const COLECCIONES = [
+  leerColeccion('perfumesArabes.json', { ruta: '/perfumes-arabes', titulo: 'Perfumes inspirados en árabes' }),
+  leerColeccion('perfumesNicho.json', { ruta: '/perfumes-nicho', titulo: 'Perfumes inspirados en nicho' }),
+];
 
 // ---------- Utilidades ----------
 const escapar = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -162,9 +166,9 @@ function datosPerfume(p) {
 
 // ---------- Listas de perfumes y parecidos ----------
 const plano = (t) => ` ${String(t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim()} `;
-const esArabe = (p) => {
+const deColeccion = ({ casas }) => (p) => {
   const texto = plano(`${p.ficha?.casa || ''} ${p.nombre}`);
-  return ARABES.casas.some((c) => texto.includes(` ${c} `));
+  return casas.some((c) => texto.includes(` ${c} `));
 };
 const deCategoria = (slug) => (p) => (p.categorias || []).some((c) => slugCategoria(c?.nombre) === slug);
 
@@ -204,7 +208,7 @@ const PAGINAS_LISTA = {
   '/': { titulo: 'Perfumes inspirados en Maracaibo', texto: 'Fragancias inspiradas en las grandes casas, preparadas para ti en el tamaño que prefieras.', filtro: () => true },
   '/categoria/hombre': { titulo: 'Perfumes para hombre', texto: 'Inspirados en las fragancias más buscadas para él, en el tamaño que prefieras.', filtro: deCategoria('hombre') },
   '/categoria/mujer': { titulo: 'Perfumes para mujer', texto: 'Inspirados en las fragancias más buscadas para ella, en el tamaño que prefieras.', filtro: deCategoria('mujer') },
-  [ARABES.ruta]: { titulo: ARABES.titulo, texto: ARABES.texto, filtro: esArabe },
+  ...Object.fromEntries(COLECCIONES.map((c) => [c.ruta, { titulo: c.titulo, texto: c.texto, filtro: deColeccion(c) }])),
 };
 
 // Lo que se ve un instante mientras carga la tienda: el saludo ocupa la primera pantalla (en el mismo lugar
@@ -212,7 +216,7 @@ const PAGINAS_LISTA = {
 function contenidoLista(ruta, productos) {
   const { titulo, texto, filtro } = PAGINAS_LISTA[ruta];
   const suyos = productos.filter(filtro).sort((a, b) => Number(Boolean(a.agotado)) - Number(Boolean(b.agotado)));
-  const menu = [['/', 'Todos'], ['/categoria/hombre', 'Para hombre'], ['/categoria/mujer', 'Para mujer'], [ARABES.ruta, ARABES.titulo], [RUTA_AL_MAYOR, 'Perfumes al mayor'],
+  const menu = [['/', 'Todos'], ['/categoria/hombre', 'Para hombre'], ['/categoria/mujer', 'Para mujer'], ...COLECCIONES.map((c) => [c.ruta, c.titulo]), [RUTA_AL_MAYOR, 'Perfumes al mayor'],
     ['/set-toda-ocasion', 'Set Toda Ocasión'], ['/comunidad', 'Reseñas y cómo llegar'], ['/about', 'Nosotros']];
   return `
 <style>
@@ -287,7 +291,7 @@ function contenidoAlMayor(productos, config) {
   ${filas ? `<h2 style="font-family:Georgia,serif;font-weight:400;color:#1c1917">Precio por perfume</h2><ul>${filas}</ul>` : ''}
   <h2 style="font-family:Georgia,serif;font-weight:400;color:#1c1917">Cómo lo recibes</h2>
   <ul><li>Delivery en Maracaibo y San Francisco</li><li>Envíos a toda Venezuela</li><li>Retiro en tienda: C.C. Aviur, local #4, Urb. Raúl Leoni</li></ul>
-  <p><a href="/">Ver perfumes</a> · <a href="/categoria/hombre">Hombre</a> · <a href="/categoria/mujer">Mujer</a> · <a href="${ARABES.ruta}">${escapar(ARABES.titulo)}</a></p>
+  <p><a href="/">Ver perfumes</a> · <a href="/categoria/hombre">Hombre</a> · <a href="/categoria/mujer">Mujer</a>${COLECCIONES.map((c) => ` · <a href="${c.ruta}">${escapar(c.titulo)}</a>`).join('')}</p>
 </main>`;
 }
 
@@ -372,7 +376,7 @@ async function sitemap() {
   const productos = (await obtenerCatalogo()) || [];
   const urls = [
     { loc: `${SITIO}/`, prioridad: '1.0' },
-    { loc: `${SITIO}${ARABES.ruta}`, prioridad: '0.9' },
+    ...COLECCIONES.map((c) => ({ loc: `${SITIO}${c.ruta}`, prioridad: '0.9' })),
     { loc: `${SITIO}${RUTA_AL_MAYOR}`, prioridad: '0.8' },
     { loc: `${SITIO}/set-toda-ocasion`, prioridad: '0.6' },
     { loc: `${SITIO}/comunidad`, prioridad: '0.6' },
@@ -510,7 +514,7 @@ async function pagina(req, res, ruta) {
   const limpia = ruta.length > 1 ? ruta.replace(/\/+$/, '') : ruta;
   const textos = PAGINAS_SEO[limpia];
   if (textos) {
-    // Portada, Hombre, Mujer y árabes: llegan con su lista de perfumes escrita (sin catálogo, la tienda se arma sola)
+    // Portada, Hombre, Mujer, árabes y nicho: llegan con su lista de perfumes escrita (sin catálogo, la tienda se arma sola)
     const productos = PAGINAS_LISTA[limpia] ? await obtenerCatalogo() : null;
     let contenido = '';
     if (limpia === RUTA_AL_MAYOR) contenido = contenidoAlMayor((await obtenerCatalogo()) || [], await obtenerDescuentoMayor());
