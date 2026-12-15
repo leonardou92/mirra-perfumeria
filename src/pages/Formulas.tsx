@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useRef } from "react";
 import { CardGridSkeleton } from '@/components/admin-skeletons';
 import { Layout } from "@/components/Layout";
-import { getFormulas, createFormula, getProductos, getFormula, updateFormula, deleteFormula, getAlmacenes, getProducto, createProduccion, searchFormulasByLike, updateFormulasByLike, setActiveFormulasByLike } from "@/integrations/api";
+import { getFormulas, createFormula, getProductos, getFormula, updateFormula, deleteFormula, getAlmacenes, getProducto, getFormulasPorTamano, updatePrecioPorTamano, setActivoPorTamano } from "@/integrations/api";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
@@ -9,9 +9,14 @@ import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
 import { parseApiError } from '@/lib/utils';
 import { Combobox } from "@/components/ui/combobox";
-import { Search, Plus, Trash2, Loader2, DollarSign, ChevronRight, PowerOff } from 'lucide-react';
+import { Search, Plus, Trash2, Loader2, DollarSign, ChevronRight, PowerOff, Layers } from 'lucide-react';
+import { CrearTamanoMasivo } from '@/components/CrearTamanoMasivo';
+import { CrearTamanosPerfume } from '@/components/CrearTamanosPerfume';
+import { usePuedeVerCostos } from '@/hooks/use-ver-costos';
 
 export default function Formulas() {
+  // Costos y margen solo para quien tiene Contabilidad (Admin)
+  const verCostos = usePuedeVerCostos();
   const [formulas, setFormulas] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -32,17 +37,13 @@ export default function Formulas() {
   const [formulaActivo, setFormulaActivo] = useState<boolean>(true);
   const [submitting, setSubmitting] = useState(false);
   // Producción modal
-  const [produceOpen, setProduceOpen] = useState(false);
-  const [produceFormula, setProduceFormula] = useState<any | null>(null);
-  const [produceCantidad, setProduceCantidad] = useState<number>(1);
-  const [produceAlmacenId, setProduceAlmacenId] = useState<number | null>(null);
-  const [produceChecking, setProduceChecking] = useState<boolean>(false);
-  const [produceAvailability, setProduceAvailability] = useState<Array<{ materia_prima_id: number; nombre?: string; disponible: number; requerido: number }>>([]);
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [debouncedQuery, setDebouncedQuery] = useState<string>('');
 
   // Bulk activate/deactivate modal state
   const [bulkDeactivateOpen, setBulkDeactivateOpen] = useState(false);
+  const [crearTamanoOpen, setCrearTamanoOpen] = useState(false);
+  const [crearPerfumeOpen, setCrearPerfumeOpen] = useState(false);
   const [bulkDeactivateQuery, setBulkDeactivateQuery] = useState('');
   const [bulkDeactivateResults, setBulkDeactivateResults] = useState<any[]>([]);
   const [bulkDeactivateSearched, setBulkDeactivateSearched] = useState(false);
@@ -60,6 +61,15 @@ export default function Formulas() {
   const [bulkNewPrice, setBulkNewPrice] = useState<string>('');
   const [bulkUpdating, setBulkUpdating] = useState(false);
   const [bulkStep, setBulkStep] = useState<'search' | 'confirm'>('search');
+  // Tamaños que existen (bulkQuery guarda el tamaño elegido, en ml)
+  const [bulkTamanos, setBulkTamanos] = useState<{ ml: number; presentaciones: number }[] | null>(null);
+  useEffect(() => {
+    if (!bulkPriceOpen && !bulkDeactivateOpen) return;
+    setBulkTamanos(null);
+    getFormulasPorTamano()
+      .then((r: any) => setBulkTamanos(Array.isArray(r?.tamanos) ? r.tamanos : []))
+      .catch((err: any) => { toast.error(parseApiError(err) || 'Error al cargar los tamaños'); setBulkTamanos([]); });
+  }, [bulkPriceOpen, bulkDeactivateOpen]);
 
   // Pagination state
   const [page, setPage] = useState<number>(1);
@@ -135,6 +145,27 @@ export default function Formulas() {
     return () => { mounted = false; };
   }, [page, debouncedQuery]);
 
+  // Recargar la página actual de la lista respetando la búsqueda escrita (después de guardar,
+  // eliminar, producir o hacer cambios masivos). Antes recargaba todas las fórmulas e ignoraba la búsqueda.
+  async function recargarLista() {
+    const q = searchTerm.trim();
+    let fres: any;
+    if (q) {
+      // @ts-ignore
+      const { searchFormulas } = await import('@/integrations/api');
+      fres = await searchFormulas(q, page);
+    } else {
+      fres = await getFormulas(page);
+    }
+    const data = Array.isArray(fres) ? fres : (fres?.data ?? []);
+    const meta = fres?.meta;
+    if (meta) {
+      setTotal(Number(meta.total ?? 0));
+      setTotalPages(Number(meta.total_pages ?? Math.ceil((meta.total ?? 0) / (meta.per_page ?? 12))));
+    }
+    await enrichAndSetFormulas(data);
+  }
+
   // Nota: no cargamos tamaños por producto aquí; las presentaciones ahora se modelan como fórmulas.
 
   const componentesEndRef = useRef<HTMLDivElement>(null);
@@ -152,23 +183,19 @@ export default function Formulas() {
     setTimeout(scrollToBottom, 100);
   }
 
-  // Recalcular costo y precio estimado cuando cambian componentes o catálogo de productos
+  // Recalcular el costo cuando cambian componentes o catálogo de productos.
+  // El precio de venta NO se toca solo: lo decide el dueño (2026-12-03).
   useEffect(() => {
     async function recalc() {
       try {
         let totalCost = 0;
-        let totalPriceFromComponents = 0;
         for (const c of componentes) {
           const qty = Number(c.cantidad || 0);
           if (!c.materia_prima_id || qty <= 0) continue;
           const mat = productos.find((p) => Number(p.id) === Number(c.materia_prima_id));
           const unitCost = Number(mat?.costo ?? mat?.cost ?? mat?.costo_promedio ?? 0) || 0;
-          const unitPrice = Number(mat?.precio_venta ?? mat?.price ?? 0) || 0;
           totalCost += unitCost * qty;
-          totalPriceFromComponents += unitPrice * qty;
         }
-        // Si el precio a partir de componentes es 0, aplicamos un multiplicador por defecto (x2)
-        const estimatedPrice = totalPriceFromComponents > 0 ? totalPriceFromComponents : (totalCost > 0 ? totalCost * 2 : 0);
         // actualizar computedCosto siempre para mostrar preview
         setComputedCosto(totalCost);
 
@@ -178,9 +205,8 @@ export default function Formulas() {
           return;
         }
 
-        // actualizar costo y precio automáticamente (siempre se recalculan al cambiar componentes/productos)
+        // actualizar el costo (si el tamaño está en Contabilidad → Costo por frasco, el servidor guarda ese)
         setCosto(totalCost > 0 ? Number(totalCost) : 0);
-        setPrecioVenta(estimatedPrice > 0 ? Number(estimatedPrice) : 0);
       } catch (e) {
         // noop
       }
@@ -242,6 +268,7 @@ export default function Formulas() {
       if (!c.cantidad || Number(c.cantidad) <= 0) return toast.error(`Ingrese cantidad válida en fila ${i + 1}`);
       if (!c.unidad || c.unidad.trim() === '') return toast.error(`Ingrese unidad en fila ${i + 1}`);
     }
+    if (!(Number(precioVenta) > 0)) return toast.error('Escribe el precio de venta');
 
     setSubmitting(true);
     try {
@@ -251,7 +278,7 @@ export default function Formulas() {
         componentes: componentes.map((c) => ({ materia_prima_id: Number(c.materia_prima_id), cantidad: Number(c.cantidad), unidad: c.unidad })),
       };
       // incluir costo y precio_venta si están calculados o el usuario los editó
-      if (costo !== null && costo !== undefined) payload.costo = Number(costo);
+      if (verCostos && costo !== null && costo !== undefined) payload.costo = Number(costo);
       if (precioVenta !== null && precioVenta !== undefined) payload.precio_venta = Number(precioVenta);
       if (editingId) payload.activo = formulaActivo;
       if (editingId) {
@@ -262,9 +289,7 @@ export default function Formulas() {
         toast.success('Fórmula creada');
       }
       // refresh current page from server
-      const fres: any = await getFormulas(page);
-      const data = Array.isArray(fres) ? fres : (fres?.data ?? []);
-      await enrichAndSetFormulas(data);
+      await recargarLista();
       setIsOpen(false);
       // reset form (incluye costo/precio)
       resetForm();
@@ -326,96 +351,11 @@ export default function Formulas() {
     try {
       await deleteFormula(id);
       toast.success('Fórmula eliminada');
-      const fres: any = await getFormulas(page);
-      const data = Array.isArray(fres) ? fres : (fres?.data ?? []);
-      await enrichAndSetFormulas(data);
+      await recargarLista();
     } catch (err) {
       console.error('Error eliminando fórmula', err);
       const msg = parseApiError(err) || 'Error al eliminar fórmula';
       toast.error(msg);
-    }
-  }
-
-  async function openProduceModal(formulaId: number) {
-    try {
-      setProduceChecking(true);
-      const f = await getFormula(formulaId);
-      if (!f) return toast.error('Fórmula no encontrada');
-      setProduceFormula(f);
-      // default almacen de venta: elegir el primer almacén que NO sea de materia prima
-      const ventaAlmacenes = (almacenes || []).filter((a: any) => !a.es_materia_prima && String(a.tipo).toLowerCase() !== 'interno');
-      setProduceAlmacenId(ventaAlmacenes.length > 0 ? Number(ventaAlmacenes[0].id) : (almacenes[0] ? Number(almacenes[0].id) : null));
-
-      // Calcular disponibilidad para cada componente (usamos getProducto para cada materia prima)
-      const comps = Array.isArray(f.componentes) ? f.componentes : [];
-      const availability: Array<{ materia_prima_id: number; nombre?: string; disponible: number; requerido: number }> = [];
-      for (const c of comps) {
-        const matId = Number(c.materia_prima_id);
-        const requerido = Number(c.cantidad || 0) * 1; // por 1 unidad
-        try {
-          const mp = await getProducto(matId);
-          // sumar inventario sólo en almacenes marcados como materia prima
-          let totalFis = 0;
-          let totalComp = 0;
-          if (Array.isArray(mp.inventario) && mp.inventario.length > 0) {
-            for (const row of mp.inventario) {
-              if (materiaAlmacenIds.has(Number(row.almacen_id))) {
-                totalFis += Number(row.stock_fisico || 0);
-                totalComp += Number(row.stock_comprometido || 0);
-              }
-            }
-          }
-          const disponible = Math.max(0, totalFis - totalComp);
-          availability.push({ materia_prima_id: matId, nombre: mp?.nombre || mp?.name || `#${matId}`, disponible, requerido });
-        } catch (e) {
-          availability.push({ materia_prima_id: matId, nombre: `#${matId}`, disponible: 0, requerido });
-        }
-      }
-      setProduceAvailability(availability);
-      setProduceCantidad(1);
-      setProduceOpen(true);
-    } catch (err) {
-      console.error('Error abriendo modal de producción', err);
-      toast.error('No se pudo preparar la producción');
-    } finally {
-      setProduceChecking(false);
-    }
-  }
-
-  async function handleProduce() {
-    if (!produceFormula) return;
-    if (!produceAlmacenId) return toast.error('Seleccione almacén de destino');
-    const qty = Number(produceCantidad || 0);
-    if (!Number.isFinite(qty) || qty <= 0) return toast.error('Cantidad inválida');
-
-    // Verificar disponibilidad multiplicando requerido por qty
-    const faltantes: string[] = [];
-    for (const a of produceAvailability) {
-      const need = Number(a.requerido || 0) * qty;
-      if (Number(a.disponible || 0) < need) {
-        faltantes.push(`${a.nombre || `#${a.materia_prima_id}`}: disponible ${a.disponible}, requiere ${need}`);
-      }
-    }
-    if (faltantes.length > 0) {
-      toast.error(`Materias primas insuficientes: ${faltantes.join(' ; ')}`);
-      return;
-    }
-
-    try {
-      setProduceChecking(true);
-      const resp = await createProduccion(Number(produceFormula.id), { cantidad: qty, almacen_venta_id: Number(produceAlmacenId) });
-      toast.success('Producción ejecutada correctamente');
-      // refresh current page (por si la API actualiza algo)
-      const fres: any = await getFormulas(page);
-      const data = Array.isArray(fres) ? fres : (fres?.data ?? []);
-      await enrichAndSetFormulas(data);
-      setProduceOpen(false);
-    } catch (err: any) {
-      console.error('Error ejecutando producción', err);
-      const msg = parseApiError(err) || 'Error al producir';
-      toast.error(msg);
-    } finally {
-      setProduceChecking(false);
     }
   }
 
@@ -456,8 +396,13 @@ export default function Formulas() {
 
   // Excluir productos sin almacén al mostrar materias primas
   const materias = productos.filter((p) => isMateriaPrima(p) && hasAnyAlmacen(p));
-  // Mostrar solo productos terminados que tengan almacén también
-  const terminados = productos.filter((p) => !isMateriaPrima(p) && hasAnyAlmacen(p));
+  // Productos terminados: los que están en el almacén de venta, aunque también tengan el de materia prima
+  // (antes tener los dos los sacaba de la lista y el personal creaba el perfume otra vez)
+  const ventaAlmacenIds = new Set<number>((almacenes || []).filter((a: any) => String(a.tipo).toLowerCase() === 'venta').map((a: any) => Number(a.id)));
+  const enAlmacenDeVenta = (p: any) =>
+    (Array.isArray(p?.inventario) && p.inventario.some((inv: any) => ventaAlmacenIds.has(Number(inv.almacen_id))))
+    || (Array.isArray(p?.almacenes) && p.almacenes.some((aid: any) => ventaAlmacenIds.has(Number(aid))));
+  const terminados = productos.filter((p) => enAlmacenDeVenta(p) || (!isMateriaPrima(p) && hasAnyAlmacen(p)));
 
   // Prepare options for Combobox
   const terminadosOptions = React.useMemo(() => terminados.map(p => ({
@@ -531,12 +476,12 @@ export default function Formulas() {
 
 
   // --- Bulk price update handlers ---
-  async function handleBulkSearch() {
-    if (!bulkQuery.trim()) return toast.error('Ingrese un término de búsqueda (ej: 30ml)');
+  async function handleBulkSearch(ml: number) {
+    setBulkQuery(String(ml));
     setBulkSearching(true);
     setBulkSearched(false);
     try {
-      const res: any = await searchFormulasByLike(bulkQuery);
+      const res: any = await getFormulasPorTamano(ml);
       const data = Array.isArray(res?.data) ? res.data : (Array.isArray(res) ? res : []);
       setBulkResults(data);
       setBulkSearched(true);
@@ -550,16 +495,14 @@ export default function Formulas() {
 
   async function handleBulkUpdate() {
     const price = Number(bulkNewPrice);
-    if (!bulkQuery.trim()) return toast.error('q requerido');
-    if (!Number.isFinite(price) || price < 0) return toast.error('Ingrese un precio válido');
+    if (!bulkQuery.trim()) return toast.error('Elige un tamaño');
+    if (!Number.isFinite(price) || price <= 0) return toast.error('Escribe un precio mayor que 0');
     setBulkUpdating(true);
     try {
-      const res: any = await updateFormulasByLike(bulkQuery, price);
-      toast.success(`Se actualizaron ${res?.updated_count ?? 0} fórmulas a $${price.toFixed(2)}`);
+      const res: any = await updatePrecioPorTamano(Number(bulkQuery), price);
+      toast.success(`Se actualizaron ${res?.updated_count ?? 0} presentaciones de ${bulkQuery} ml a $${price.toFixed(2)}`);
       // Refresh formula list
-      const fres: any = await getFormulas(page);
-      const data = Array.isArray(fres) ? fres : (fres?.data ?? []);
-      await enrichAndSetFormulas(data);
+      await recargarLista();
       // Reset and close
       setBulkPriceOpen(false);
       setBulkStep('search');
@@ -584,12 +527,12 @@ export default function Formulas() {
   }
 
   // --- Bulk deactivate handlers ---
-  async function handleBulkDeactivateSearch() {
-    if (!bulkDeactivateQuery.trim()) return toast.error('Ingrese un término de búsqueda (ej: 30ml)');
+  async function handleBulkDeactivateSearch(ml: number) {
+    setBulkDeactivateQuery(String(ml));
     setBulkDeactivateSearching(true);
     setBulkDeactivateSearched(false);
     try {
-      const res: any = await searchFormulasByLike(bulkDeactivateQuery);
+      const res: any = await getFormulasPorTamano(ml);
       const data = Array.isArray(res?.data) ? res.data : (Array.isArray(res) ? res : []);
       setBulkDeactivateResults(data);
       setBulkDeactivateSearched(true);
@@ -602,15 +545,13 @@ export default function Formulas() {
   }
 
   async function handleBulkDeactivate() {
-    if (!bulkDeactivateQuery.trim()) return toast.error('q requerido');
+    if (!bulkDeactivateQuery.trim()) return toast.error('Elige un tamaño');
     setBulkDeactivating(true);
     const activar = bulkDeactivateAction === 'activate';
     try {
-      const res: any = await setActiveFormulasByLike(bulkDeactivateQuery, activar);
-      toast.success(`Se ${activar ? 'activaron' : 'inactivaron'} ${res?.updated_count ?? 0} fórmulas`);
-      const fres: any = await getFormulas(page);
-      const data = Array.isArray(fres) ? fres : (fres?.data ?? []);
-      await enrichAndSetFormulas(data);
+      const res: any = await setActivoPorTamano(Number(bulkDeactivateQuery), activar);
+      toast.success(`Se ${activar ? 'activaron' : 'inactivaron'} ${res?.updated_count ?? 0} presentaciones de ${bulkDeactivateQuery} ml`);
+      await recargarLista();
       setBulkDeactivateOpen(false);
       resetBulkDeactivateModal();
     } catch (err: any) {
@@ -638,7 +579,23 @@ export default function Formulas() {
             <h2 className="text-2xl font-semibold tracking-tight">Fórmulas</h2>
             <p className="text-sm text-muted-foreground">Gestión de fórmulas y producción</p>
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
+            <Button
+              variant="outline"
+              onClick={() => setCrearPerfumeOpen(true)}
+              className="h-11 px-4 gap-2"
+            >
+              <Plus className="h-4 w-4" />
+              Crear todos los tamaños
+            </Button>
+            <Button
+              variant="outline"
+              onClick={() => setCrearTamanoOpen(true)}
+              className="h-11 px-4 gap-2"
+            >
+              <Layers className="h-4 w-4" />
+              Crear tamaño en masa
+            </Button>
             <Button
               variant="outline"
               onClick={() => { resetBulkDeactivateModal(); setBulkDeactivateOpen(true); }}
@@ -699,14 +656,6 @@ export default function Formulas() {
                       <div className="flex flex-wrap gap-2 mb-3">
                         <Button
                           size="sm"
-                          variant="secondary"
-                          onClick={() => openProduceModal(f.id)}
-                          className="flex-1 min-w-[80px]"
-                        >
-                          Producir
-                        </Button>
-                        <Button
-                          size="sm"
                           variant="outline"
                           onClick={() => handleEdit(f.id)}
                           className="flex-1 min-w-[70px]"
@@ -728,7 +677,8 @@ export default function Formulas() {
                           <span className="truncate">{f.producto_terminado_nombre ?? f.producto_terminado_id}</span>
                         </div>
                       </div>
-                      <div className="grid grid-cols-2 gap-1 mb-2 text-xs bg-muted/50 p-1.5 rounded">
+                      <div className={`grid ${verCostos ? 'grid-cols-2' : 'grid-cols-1'} gap-1 mb-2 text-xs bg-muted/50 p-1.5 rounded`}>
+                        {verCostos && (
                         <div className="text-center">
                           <div className="font-medium text-muted-foreground">Costo</div>
                           <div className="font-semibold text-foreground">
@@ -736,6 +686,7 @@ export default function Formulas() {
                               `$${Number(f.costo).toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '-'}
                           </div>
                         </div>
+                        )}
                         <div className="text-center">
                           <div className="font-medium text-muted-foreground">Precio</div>
                           <div className="font-semibold text-foreground">
@@ -898,12 +849,14 @@ export default function Formulas() {
                           </div>
                         </div>
 
+                        {verCostos && (
                         <div className="col-span-4 sm:col-span-2">
                           <label className="text-xs font-medium text-muted-foreground block mb-1">Costo/u</label>
                           <div className="text-sm p-2 bg-background rounded border border-border">
                             ${getUnitCost(comp.materia_prima_id ?? null).toFixed(2)}
                           </div>
                         </div>
+                        )}
 
                         <div className="col-span-6 sm:col-span-1 flex items-end justify-end">
                           <Button
@@ -923,7 +876,8 @@ export default function Formulas() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-2">
+              <div className={`grid grid-cols-1 ${verCostos ? 'md:grid-cols-2' : ''} gap-6 pt-2`}>
+                {verCostos && (
                 <div className="space-y-2">
                   <label className="text-sm font-medium">Costo estimado</label>
                   <div className="relative">
@@ -945,7 +899,11 @@ export default function Formulas() {
                   <p className="text-xs text-muted-foreground">
                     Calculado: <span className="font-medium">${computedCosto.toFixed(2)}</span>
                   </p>
+                  <p className="text-xs text-muted-foreground">
+                    Si el tamaño está en Contabilidad → Costo por frasco, al guardar se usa ese costo.
+                  </p>
                 </div>
+                )}
 
                 <div className="space-y-2">
                   <label className="text-sm font-medium">Precio de venta</label>
@@ -954,7 +912,7 @@ export default function Formulas() {
                       className="w-full pl-8"
                       type="number"
                       step="0.01"
-                      value={String(precioVenta ?? 0)}
+                      value={precioVenta ? String(precioVenta) : ''}
                       onChange={(e) => {
                         const v = e.target.value;
                         const n = v === '' ? 0 : Number(v);
@@ -964,11 +922,13 @@ export default function Formulas() {
                     />
                     <span className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground">$</span>
                   </div>
+                  {verCostos && (
                   <p className="text-xs text-muted-foreground">
                     Margen: <span className="font-medium">
                       {costo > 0 ? `${((precioVenta / costo - 1) * 100).toFixed(1)}%` : '0%'}
                     </span>
                   </p>
+                  )}
                 </div>
               </div>
             </div>
@@ -1020,52 +980,8 @@ export default function Formulas() {
           </DialogContent>
         </Dialog>
 
-        {/* Producción dialog */}
-        <Dialog open={produceOpen} onOpenChange={(open) => { setProduceOpen(open); if (!open) setProduceFormula(null); }}>
-          <DialogContent className="w-full h-[100dvh] rounded-none sm:rounded-lg sm:h-auto sm:max-h-[90vh] overflow-y-auto sm:max-w-2xl">
-            <DialogHeader>
-              <DialogTitle>Producir desde fórmula</DialogTitle>
-              <DialogDescription>Verifica materias primas y ejecuta la producción.</DialogDescription>
-            </DialogHeader>
-
-            {produceFormula ? (
-              <div className="space-y-4 p-2">
-                <div className="text-sm">Fórmula: <strong>{produceFormula.nombre}</strong></div>
-                <div>
-                  <label className="text-sm">Cantidad a producir</label>
-                  <Input type="number" min={1} value={produceCantidad} onChange={(e) => setProduceCantidad(Number(e.target.value || 1))} className="h-11 text-base" />
-                </div>
-                <div>
-                  <label className="text-sm">Almacén de venta (destino)</label>
-                  <select className="w-full rounded-md border px-2 h-11 text-base" value={produceAlmacenId ?? ''} onChange={(e) => setProduceAlmacenId(e.target.value ? Number(e.target.value) : null)}>
-                    <option value="">-- seleccione almacén destino --</option>
-                    {(almacenes || []).filter((a: any) => !a.es_materia_prima).map((a: any) => (
-                      <option key={a.id} value={a.id}>{a.nombre || a.id}</option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <h4 className="font-medium">Disponibilidad de materias primas (por unidad)</h4>
-                  <ul className="text-sm list-disc pl-4">
-                    {produceAvailability.map((a) => (
-                      <li key={a.materia_prima_id} className={a.disponible < a.requerido ? 'text-red-600' : ''}>
-                        {a.nombre} — disponible: {a.disponible} — requerido por unidad: {a.requerido}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-
-                <div className="flex justify-end gap-2">
-                  <Button variant="outline" className="h-11" onClick={() => { setProduceOpen(false); setProduceFormula(null); }}>Cancelar</Button>
-                  <Button className="h-11" disabled={produceChecking} onClick={handleProduce}>{produceChecking ? 'Procesando...' : 'Ejecutar producción'}</Button>
-                </div>
-              </div>
-            ) : (
-              <div className="p-4">Cargando...</div>
-            )}
-          </DialogContent>
-        </Dialog>
+        <CrearTamanoMasivo open={crearTamanoOpen} onOpenChange={setCrearTamanoOpen} onCreado={recargarLista} />
+        <CrearTamanosPerfume open={crearPerfumeOpen} onOpenChange={setCrearPerfumeOpen} onCreado={recargarLista} />
 
         {/* Bulk deactivate dialog */}
         <Dialog open={bulkDeactivateOpen} onOpenChange={(open) => { setBulkDeactivateOpen(open); if (!open) resetBulkDeactivateModal(); }}>
@@ -1076,7 +992,7 @@ export default function Formulas() {
                 Activar / Inactivar Fórmulas en Masa
               </DialogTitle>
               <DialogDescription className="text-sm text-muted-foreground">
-                Busca fórmulas por nombre (ej: "30ml", "60ml") y activa o inactiva todas las que coincidan.
+                Elige un tamaño y activa o inactiva todas sus presentaciones. Inactivar un tamaño lo quita de la tienda en todos los perfumes.
               </DialogDescription>
             </DialogHeader>
 
@@ -1105,34 +1021,27 @@ export default function Formulas() {
               {/* Step 1: Search */}
               {bulkDeactivateStep === 'search' && (
                 <div className="space-y-4">
-                  <div className="flex gap-2">
-                    <div className="relative flex-1">
-                      <Input
-                        type="text"
-                        placeholder='Ej: "30ml", "60ml", "100ml"...'
-                        value={bulkDeactivateQuery}
-                        onChange={(e) => { setBulkDeactivateQuery(e.target.value); setBulkDeactivateSearched(false); }}
-                        onKeyDown={(e) => { if (e.key === 'Enter') handleBulkDeactivateSearch(); }}
-                        className="pl-10 h-11 text-base"
-                      />
-                      <svg
-                        className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400"
-                        xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor"
-                      >
-                        <path fillRule="evenodd" d="M8 4a4 4 0 100 8 4 4 0 000-8zM2 8a6 6 0 1110.89 3.476l4.817 4.817a1 1 0 01-1.414 1.414l-4.816-4.816A6 6 0 012 8z" clipRule="evenodd" />
-                      </svg>
-                    </div>
-                    <Button onClick={handleBulkDeactivateSearch} disabled={bulkDeactivateSearching || !bulkDeactivateQuery.trim()} className="gap-2">
-                      {bulkDeactivateSearching ? (
-                        <>
-                          <svg className="animate-spin h-4 w-4" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-                          </svg>
-                          Buscando...
-                        </>
-                      ) : 'Buscar'}
-                    </Button>
+                  <div className="space-y-2">
+                    <p className="text-sm font-medium">Tamaño</p>
+                    {bulkTamanos === null ? (
+                      <p className="text-sm text-muted-foreground flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" /> Cargando tamaños…</p>
+                    ) : bulkTamanos.length === 0 ? (
+                      <p className="text-sm text-muted-foreground">No hay presentaciones con tamaño en el nombre.</p>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        {bulkTamanos.map((t) => {
+                          const elegido = bulkDeactivateQuery === String(t.ml);
+                          return (
+                            <button key={t.ml} type="button" disabled={bulkDeactivateSearching}
+                              onClick={() => handleBulkDeactivateSearch(t.ml)}
+                              className={`rounded-full border px-4 py-2 text-sm font-medium transition-colors ${elegido ? 'bg-foreground text-white border-foreground' : 'bg-white hover:bg-muted'}`}>
+                              {t.ml.toLocaleString('es-VE')} ml <span className={elegido ? 'text-white/70' : 'text-muted-foreground'}>({t.presentaciones})</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                    {bulkDeactivateSearching && <p className="text-sm text-muted-foreground flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" /> Buscando…</p>}
                   </div>
 
                   {bulkDeactivateSearched && (
@@ -1142,13 +1051,13 @@ export default function Formulas() {
                           <svg xmlns="http://www.w3.org/2000/svg" className="h-10 w-10 mx-auto mb-2 text-gray-300" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
                           </svg>
-                          No se encontraron fórmulas que contengan <strong>"{bulkDeactivateQuery}"</strong>
+                          No hay presentaciones de <strong>{bulkDeactivateQuery} ml</strong>
                         </div>
                       ) : (
                         <>
                           <div className="bg-muted/50 px-4 py-2.5 border-b flex items-center justify-between">
                             <span className="text-sm font-medium">
-                              Se encontraron <strong className="text-primary">{bulkDeactivateResults.length}</strong> fórmula{bulkDeactivateResults.length !== 1 ? 's' : ''} que coinciden con <strong>"{bulkDeactivateQuery}"</strong>
+                              Se encontraron <strong className="text-primary">{bulkDeactivateResults.length}</strong> presentaci{bulkDeactivateResults.length !== 1 ? 'ones' : 'ón'} de <strong>{bulkDeactivateQuery} ml</strong>
                             </span>
                           </div>
                           <div className="max-h-[300px] overflow-y-auto">
@@ -1227,8 +1136,8 @@ export default function Formulas() {
                       <div>
                         <p className={`font-medium ${bulkDeactivateAction === 'activate' ? 'text-green-800' : 'text-red-800'}`}>Confirmar acción</p>
                         <p className={`text-sm mt-1 ${bulkDeactivateAction === 'activate' ? 'text-green-700' : 'text-red-700'}`}>
-                          Estás a punto de <strong>{bulkDeactivateAction === 'activate' ? 'activar' : 'inactivar'}</strong> <strong>{bulkDeactivateResults.length}</strong> fórmula{bulkDeactivateResults.length !== 1 ? 's' : ''} que
-                          contienen <strong>"{bulkDeactivateQuery}"</strong> en su nombre.
+                          Estás a punto de <strong>{bulkDeactivateAction === 'activate' ? 'activar' : 'inactivar'}</strong> <strong>{bulkDeactivateResults.length}</strong> presentaci{bulkDeactivateResults.length !== 1 ? 'ones' : 'ón'} de{' '}
+                          <strong>{bulkDeactivateQuery} ml</strong>.{bulkDeactivateAction === 'deactivate' ? <> El <strong>{bulkDeactivateQuery} ml</strong> dejará de verse en la tienda en todos los perfumes.</> : null}
                         </p>
                       </div>
                     </div>
@@ -1289,7 +1198,7 @@ export default function Formulas() {
                   <Button
                     onClick={handleBulkDeactivate}
                     disabled={bulkDeactivating}
-                    className={`gap-2 ${bulkDeactivateAction === 'activate' ? 'bg-green-600 hover:bg-green-700' : 'bg-red-600 hover:bg-red-700'}`}
+                    className="gap-2 bg-foreground text-white hover:bg-black"
                   >
                     {bulkDeactivating ? (
                       <>
@@ -1299,7 +1208,7 @@ export default function Formulas() {
                     ) : (
                       <>
                         <PowerOff className="h-4 w-4" />
-                        {bulkDeactivateAction === 'activate' ? 'Activar' : 'Inactivar'} {bulkDeactivateResults.length} fórmula{bulkDeactivateResults.length !== 1 ? 's' : ''}
+                        {bulkDeactivateAction === 'activate' ? 'Activar' : 'Inactivar'} {bulkDeactivateQuery} ml ({bulkDeactivateResults.length})
                       </>
                     )}
                   </Button>
@@ -1321,7 +1230,7 @@ export default function Formulas() {
                 Actualizar Precios en Masa
               </DialogTitle>
               <DialogDescription className="text-sm text-muted-foreground">
-                Busca fórmulas por nombre (ej: "30ml", "60ml") y actualiza el precio de venta de todas las que coincidan.
+                Elige un tamaño y cambia el precio de venta de todas sus presentaciones (también las desactivadas y las de perfumes ocultos).
               </DialogDescription>
             </DialogHeader>
 
@@ -1350,34 +1259,27 @@ export default function Formulas() {
               {/* Step 1: Search */}
               {bulkStep === 'search' && (
                 <div className="space-y-4">
-                  <div className="flex gap-2">
-                    <div className="relative flex-1">
-                      <Input
-                        type="text"
-                        placeholder='Ej: "30ml", "60ml", "100ml"...'
-                        value={bulkQuery}
-                        onChange={(e) => { setBulkQuery(e.target.value); setBulkSearched(false); }}
-                        onKeyDown={(e) => { if (e.key === 'Enter') handleBulkSearch(); }}
-                        className="pl-10 h-11 text-base"
-                      />
-                      <svg
-                        className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400"
-                        xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor"
-                      >
-                        <path fillRule="evenodd" d="M8 4a4 4 0 100 8 4 4 0 000-8zM2 8a6 6 0 1110.89 3.476l4.817 4.817a1 1 0 01-1.414 1.414l-4.816-4.816A6 6 0 012 8z" clipRule="evenodd" />
-                      </svg>
-                    </div>
-                    <Button onClick={handleBulkSearch} disabled={bulkSearching || !bulkQuery.trim()} className="gap-2">
-                      {bulkSearching ? (
-                        <>
-                          <svg className="animate-spin h-4 w-4" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-                          </svg>
-                          Buscando...
-                        </>
-                      ) : 'Buscar'}
-                    </Button>
+                  <div className="space-y-2">
+                    <p className="text-sm font-medium">Tamaño</p>
+                    {bulkTamanos === null ? (
+                      <p className="text-sm text-muted-foreground flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" /> Cargando tamaños…</p>
+                    ) : bulkTamanos.length === 0 ? (
+                      <p className="text-sm text-muted-foreground">No hay presentaciones con tamaño en el nombre.</p>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        {bulkTamanos.map((t) => {
+                          const elegido = bulkQuery === String(t.ml);
+                          return (
+                            <button key={t.ml} type="button" disabled={bulkSearching}
+                              onClick={() => handleBulkSearch(t.ml)}
+                              className={`rounded-full border px-4 py-2 text-sm font-medium transition-colors ${elegido ? 'bg-foreground text-white border-foreground' : 'bg-white hover:bg-muted'}`}>
+                              {t.ml.toLocaleString('es-VE')} ml <span className={elegido ? 'text-white/70' : 'text-muted-foreground'}>({t.presentaciones})</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                    {bulkSearching && <p className="text-sm text-muted-foreground flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin" /> Buscando…</p>}
                   </div>
 
                   {/* Results */}
@@ -1388,13 +1290,13 @@ export default function Formulas() {
                           <svg xmlns="http://www.w3.org/2000/svg" className="h-10 w-10 mx-auto mb-2 text-gray-300" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
                           </svg>
-                          No se encontraron fórmulas que contengan <strong>"{bulkQuery}"</strong>
+                          No hay presentaciones de <strong>{bulkQuery} ml</strong>
                         </div>
                       ) : (
                         <>
                           <div className="bg-muted/50 px-4 py-2.5 border-b flex items-center justify-between">
                             <span className="text-sm font-medium">
-                              Se encontraron <strong className="text-primary">{bulkResults.length}</strong> fórmula{bulkResults.length !== 1 ? 's' : ''} que coinciden con <strong>"{bulkQuery}"</strong>
+                              Se encontraron <strong className="text-primary">{bulkResults.length}</strong> presentaci{bulkResults.length !== 1 ? 'ones' : 'ón'} de <strong>{bulkQuery} ml</strong>
                             </span>
                           </div>
                           <div className="max-h-[300px] overflow-y-auto">
@@ -1410,7 +1312,7 @@ export default function Formulas() {
                                 {bulkResults.map((f: any, idx: number) => (
                                   <tr key={f.id || idx} className="hover:bg-muted/20 transition-colors">
                                     <td className="px-4 py-2 text-muted-foreground">{idx + 1}</td>
-                                    <td className="px-4 py-2 font-medium">{f.nombre || f.titulo || `Fórmula #${f.id}`}</td>
+                                    <td className="px-4 py-2 font-medium">{f.nombre || f.titulo || `Fórmula #${f.id}`}{f.activo === false && <span className="ml-2 rounded bg-muted px-1.5 py-0.5 text-xs font-normal text-muted-foreground">Desactivada</span>}</td>
                                     <td className="px-4 py-2 text-right">
                                       {f.precio_venta != null
                                         ? <span className="font-semibold text-green-700">${Number(f.precio_venta).toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
@@ -1440,8 +1342,8 @@ export default function Formulas() {
                       <div>
                         <p className="font-medium text-amber-800">Confirmar actualización</p>
                         <p className="text-sm text-amber-700 mt-1">
-                          Estás a punto de actualizar el <strong>precio de venta</strong> de <strong>{bulkResults.length}</strong> fórmula{bulkResults.length !== 1 ? 's' : ''} que
-                          contienen <strong>"{bulkQuery}"</strong> en su nombre.
+                          Estás a punto de actualizar el <strong>precio de venta</strong> de <strong>{bulkResults.length}</strong> presentaci{bulkResults.length !== 1 ? 'ones' : 'ón'} de{' '}
+                          <strong>{bulkQuery} ml</strong>.
                         </p>
                       </div>
                     </div>
@@ -1463,7 +1365,7 @@ export default function Formulas() {
                       <span className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground font-medium">$</span>
                     </div>
                     <p className="text-xs text-muted-foreground">
-                      Este precio se aplicará a las {bulkResults.length} fórmulas encontradas.
+                      Este precio se aplicará a las {bulkResults.length} presentaciones de {bulkQuery} ml.
                     </p>
                   </div>
 
@@ -1526,8 +1428,8 @@ export default function Formulas() {
                   </Button>
                   <Button
                     onClick={handleBulkUpdate}
-                    disabled={bulkUpdating || !bulkNewPrice || Number(bulkNewPrice) < 0}
-                    className="gap-2 bg-green-600 hover:bg-green-700"
+                    disabled={bulkUpdating || !bulkNewPrice || !(Number(bulkNewPrice) > 0)}
+                    className="gap-2 bg-foreground text-white hover:bg-black"
                   >
                     {bulkUpdating ? (
                       <>
