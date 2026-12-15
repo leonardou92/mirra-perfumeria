@@ -3351,8 +3351,8 @@ export default function Pedidos() {
                   }}
                   onSuccess={async (data: any) => {
                     const currentId = selectedPedido?.id;
-                    // Asegurar que actualizamos pagosMap para que el listado muestre 'Pagado'
-                    try { await refreshPagosMap(); } catch (e) { console.debug(e); }
+                    // Para que el listado muestre 'Pagado'. Sin esperar: la ventana se cierra ya.
+                    void refreshPagosMap();
                     toast.success('Pedido completado y pago registrado');
                     setSelectedPedido((s: any) => {
                       if (!s || s.id !== currentId) return s;
