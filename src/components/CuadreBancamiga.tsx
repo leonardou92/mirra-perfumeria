@@ -31,7 +31,7 @@ const finRef = (r: string) => (r && r.length > 6 ? `…${r.slice(-6)}` : r || 's
 
 function Pedido({ id, cliente }: { id: number | null; cliente?: string | null }) {
   if (id == null) return <span className="font-medium">Sin pedido</span>;
-  return <><Link to={`/pedidos?pedido=${id}`} className="font-medium underline underline-offset-2">Pedido #{id}</Link>{cliente ? ` · ${cliente}` : ''}</>;
+  return <><Link to={`/pedidos?pedido=${id}&ver=pagos`} className="font-medium underline underline-offset-2">Pedido #{id}</Link>{cliente ? ` · ${cliente}` : ''}</>;
 }
 
 /** Lee la tabla del archivo de Bancamiga: cada fila, los textos de sus celdas. */
