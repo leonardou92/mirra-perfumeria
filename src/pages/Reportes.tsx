@@ -28,6 +28,7 @@ import RecomprasReport from '@/components/RecomprasReport';
 import ComparativoReport from '@/components/ComparativoReport';
 import RentabilidadReport from '@/components/RentabilidadReport';
 import RankingFraganciasReport from '@/components/RankingFraganciasReport';
+import CuadreCobros from '@/components/CuadreCobros';
 
 type ReportSlug =
   | 'resumen-general'
@@ -249,6 +250,10 @@ export default function Reportes() {
 }
 
 function ReportesContenido({ permitidos }: { permitidos: Set<ReportSlug> }) {
+  // Cierre diario → Cuadre de cobros: quién puede anotar los deliverys en Contabilidad
+  const { token: tokenSesion } = useAuth();
+  const { hasPermission: tienePermiso } = usePermissions();
+  const puedeAnotarGastos = esAdmin(tokenSesion) || tienePermiso('contabilidad') || tienePermiso('gastos_registrar');
   const location = useLocation();
   const selectedReport = getReportSlug(location.pathname);
   // Al tocar un reporte de la lista, bajar hasta donde empieza (en el teléfono la lista es larga)
@@ -288,6 +293,7 @@ function ReportesContenido({ permitidos }: { permitidos: Set<ReportSlug> }) {
   const [fechaCierre, setFechaCierre] = useState(getTodayDateValue);
   const [cierreDiario, setCierreDiario] = useState<any>(null);
   const [cierreError, setCierreError] = useState('');
+  const [cierreRecarga, setCierreRecarga] = useState(0);
   const [fechaInicio, setFechaInicio] = useState(() => {
     const now = new Date();
     return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
@@ -347,7 +353,7 @@ function ReportesContenido({ permitidos }: { permitidos: Set<ReportSlug> }) {
 
     void loadDailyClose();
     return () => { cancelled = true; };
-  }, [selectedReport, fechaCierre]);
+  }, [selectedReport, fechaCierre, cierreRecarga]);
 
   useEffect(() => {
     if (selectedReport !== 'ventas-metodo') return;
@@ -1010,6 +1016,14 @@ function ReportesContenido({ permitidos }: { permitidos: Set<ReportSlug> }) {
                       </Card>
                     ))}
                   </div>
+
+                  {close.cuadre && (
+                    <CuadreCobros
+                      cuadre={close.cuadre}
+                      puedeAnotar={puedeAnotarGastos}
+                      onAnotado={() => setCierreRecarga((n) => n + 1)}
+                    />
+                  )}
 
                   {close.pedidos_sin_tasa > 0 && (
                     <p role="status" className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">

@@ -190,6 +190,11 @@ export async function getCierreDiario(fecha: string) {
   return apiFetch(`/pedidos-venta/cierre-diario?${params.toString()}`);
 }
 
+// Cierre diario → Cuadre de cobros: anota en Contabilidad los deliverys de ese día que faltan (un solo gasto)
+export async function anotarDeliverysDelDia(fecha: string): Promise<{ gasto_id: number; cantidad: number; usd: number; bs: number }> {
+  return apiFetch('/contabilidad/deliverys-del-dia', { method: 'POST', body: JSON.stringify({ fecha }) });
+}
+
 export async function getPedidosPaginated(page = 1, limit = 12, estado?: string, conCupon?: boolean) {
   let url = `/pedidos-venta/paginated?page=${page}&limit=${limit}`;
   if (estado) url += `&estado=${encodeURIComponent(estado)}`;
