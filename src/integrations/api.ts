@@ -190,6 +190,11 @@ export async function getCierreDiario(fecha: string) {
   return apiFetch(`/pedidos-venta/cierre-diario?${params.toString()}`);
 }
 
+// Cierre diario → comparar con los movimientos de Bancamiga (filas de la tabla del archivo; no se guarda)
+export async function compararConBancamiga(filas: string[][]) {
+  return apiFetch('/pedidos-venta/cierre-diario/banco', { method: 'POST', body: JSON.stringify({ filas }) });
+}
+
 // Cierre diario → Cuadre de cobros: anota en Contabilidad los deliverys de ese día que faltan (un solo gasto)
 export async function anotarDeliverysDelDia(fecha: string): Promise<{ gasto_id: number; cantidad: number; usd: number; bs: number }> {
   return apiFetch('/contabilidad/deliverys-del-dia', { method: 'POST', body: JSON.stringify({ fecha }) });

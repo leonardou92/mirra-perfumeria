@@ -29,6 +29,7 @@ import ComparativoReport from '@/components/ComparativoReport';
 import RentabilidadReport from '@/components/RentabilidadReport';
 import RankingFraganciasReport from '@/components/RankingFraganciasReport';
 import CuadreCobros from '@/components/CuadreCobros';
+import CuadreBancamiga from '@/components/CuadreBancamiga';
 
 type ReportSlug =
   | 'resumen-general'
@@ -1024,6 +1025,7 @@ function ReportesContenido({ permitidos }: { permitidos: Set<ReportSlug> }) {
                       onAnotado={() => setCierreRecarga((n) => n + 1)}
                     />
                   )}
+                  <CuadreBancamiga key={fechaCierre} fechaCierre={fechaCierre} />
 
                   {close.pedidos_sin_tasa > 0 && (
                     <p role="status" className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
