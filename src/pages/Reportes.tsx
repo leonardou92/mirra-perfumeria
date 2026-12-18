@@ -30,6 +30,7 @@ import RentabilidadReport from '@/components/RentabilidadReport';
 import RankingFraganciasReport from '@/components/RankingFraganciasReport';
 import CuadreCobros from '@/components/CuadreCobros';
 import CuadreBancamiga from '@/components/CuadreBancamiga';
+import CopiarCierre from '@/components/CopiarCierre';
 
 type ReportSlug =
   | 'resumen-general'
@@ -1005,6 +1006,7 @@ function ReportesContenido({ permitidos }: { permitidos: Set<ReportSlug> }) {
               {cierreError && <p role="alert" className="text-sm text-destructive">{cierreError}</p>}
               {!cierreError && close && (
                 <>
+                  <CopiarCierre close={close} fecha={fechaCierre} />
                   <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
                     <Card><CardContent className="p-4"><p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">Pedidos vendidos</p><p className="mt-2 text-2xl font-semibold tabular-nums">{close.cantidad_pedidos}</p><p className="mt-1 text-xs text-muted-foreground">Completados con pago</p></CardContent></Card>
                     {amountRows.map((row) => (
@@ -1085,6 +1087,26 @@ function ReportesContenido({ permitidos }: { permitidos: Set<ReportSlug> }) {
                             </div>
                           ))}
                         </div>
+                      </CardContent>
+                    </Card>
+                  )}
+
+                  {close.por_cobrar?.cantidad_pedidos > 0 && (
+                    <Card className="border-sky-200 bg-sky-50/40">
+                      <CardHeader className="border-b border-sky-200/70 pb-3">
+                        <CardTitle className="text-base font-medium">📋 Cuentas por cobrar (entregados sin pago)</CardTitle>
+                        <p className="text-xs text-muted-foreground">
+                          Se entregaron {close.por_cobrar.unidades} perfume(s) en {close.por_cobrar.cantidad_pedidos} pedido(s) por {formatCloseUsd(close.por_cobrar.valor_usd)} · {formatCloseBs(close.por_cobrar.valor_bs)}.
+                          Pasan a vendidos cuando se registre el pago.
+                        </p>
+                      </CardHeader>
+                      <CardContent className="space-y-2 pt-4">
+                        {(close.por_cobrar.pedidos || []).map((pedido: any) => (
+                          <div key={pedido.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-sky-200 bg-white px-3 py-2 text-sm">
+                            <Link to={`/pedidos?pedido=${pedido.id}`} className="font-medium underline underline-offset-2">Pedido #{pedido.id} · {pedido.cliente}</Link>
+                            <span className="tabular-nums text-muted-foreground">{pedido.unidades} perfume(s) · {formatCloseUsd(pedido.valor_usd)}</span>
+                          </div>
+                        ))}
                       </CardContent>
                     </Card>
                   )}
